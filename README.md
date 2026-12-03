@@ -1,12 +1,12 @@
 # PersonaTrace
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![MCP](https://img.shields.io/badge/MCP-ready-4B5563)](docs/MCP.md)
+[![MCP](https://img.shields.io/badge/MCP-ready-4B5563)](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/MCP.md)
 
 **Local memory for AI applications. Remember what a user said, what still applies, and where it came from.**
 
-[中文](README.zh-CN.md) · [Quick start](#quick-start) · [MCP setup](docs/MCP.md) · [Evaluation and comparisons](docs/LONGMEMEVAL.md)
+[中文](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/README.zh-CN.md) · [Quick start](#quick-start) · [MCP setup](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/MCP.md) · [Evaluation and comparisons](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/LONGMEMEVAL.md)
 
 ## Why PersonaTrace
 
@@ -14,7 +14,7 @@
 
 Suppose a user says, “Start with the short version when I'm at Tuesday rehearsal.” When they ask for a proposal review at 19:00 next Tuesday, the host can start with a summary while leaving their actual activity uncertain. On Wednesday the rehearsal preference does not apply. If the user cancels today's rehearsal and asks for details, today's exception and their current request take priority. After they change the ongoing preference, the next rehearsal uses the new version. Historical queries can still show the earlier preference and its source.
 
-The [four-scenario example](scripts/demo_correction.py) shows the memory PersonaTrace supplies to the host.
+The [four-scenario example](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/scripts/demo_correction.py) shows the memory PersonaTrace supplies to the host.
 
 ## What the host gets
 
@@ -67,11 +67,11 @@ finally:
 }
 ```
 
-Start with `memory_turn`, `memory_remember`, `memory_context`, and `memory_episodes`. For sums or differences, `memory_calculate` takes operands and units that the host has verified. [Tool and configuration guide](docs/MCP.md)
+Start with `memory_turn`, `memory_remember`, `memory_context`, and `memory_episodes`. For sums or differences, `memory_calculate` takes operands and units that the host has verified. [Tool and configuration guide](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/MCP.md)
 
 ### Semantic search for longer conversation histories
 
-Install `python -m pip install -e ".[vector]"` from this checkout and set `PERSONA_EMBEDDING_MODEL` in the MCP server environment. Local Chroma supplies semantic candidates. SQLite supplies original turns and state. Use `personatrace-doctor --reindex` to backfill existing turns. Lexical and time retrieval remain available if the index is unavailable. [Setup](docs/MCP.md#optional-semantic-search-for-conversation-history)
+Install `python -m pip install -e ".[vector]"` from this checkout and set `PERSONA_EMBEDDING_MODEL` in the MCP server environment. Local Chroma supplies semantic candidates. SQLite supplies original turns and state. Use `personatrace-doctor --reindex` to backfill existing turns. Lexical and time retrieval remain available if the index is unavailable. [Setup](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/MCP.md#optional-semantic-search-for-conversation-history)
 
 On the same 30 English preference questions, enabling the Chroma arm increased correct evidence-session hits from **22/30 to 25/30** and direct hits on at least one marked turn from **12/30 to 16/30**. With an existing index, the local median query time went from **17.4 ms to 586.1 ms**. This comparison measures evidence retrieval.
 
@@ -90,11 +90,11 @@ On the same 30 English preference questions, enabling the Chroma arm increased c
 
 DeepSeek Flash answered and judged the questions. The run used hybrid retrieval, cross-encoder reranking, and up to 18 sessions. The scored set used **12,307,609 input tokens and 905,092 output tokens**. Wall time including startup and the pilot was **13 min 17 s**. These are end-to-end QA results for the recorded configuration. Routine behavior and MCP integration have separate regression tests and the runnable example above.
 
-[Method, previous results, and comparisons](docs/LONGMEMEVAL.md) · [Summary JSON](benchmarks/longmemeval/deepseek-flash-2026-12-02.json) · [500 per-question results](benchmarks/longmemeval/deepseek-flash-2026-12-02.jsonl)
+[Method, previous results, and comparisons](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/LONGMEMEVAL.md) · [Summary JSON](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/benchmarks/longmemeval/deepseek-flash-2026-12-02.json) · [500 per-question results](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/benchmarks/longmemeval/deepseek-flash-2026-12-02.jsonl)
 
 ## Design and maintenance
 
-- [Temporal memory](docs/MEMORY_V2.md) · [Design notes](docs/DESIGN_NOTES.md) · [Pitfalls](docs/PITFALLS.md) · [Routine research](docs/ROUTINE_MEMORY_RESEARCH.md)
-- [Local retrieval checks](docs/LOCAL_EVAL.md) · [Upgrade and migration](docs/UPGRADING.md) · [Changelog](CHANGELOG.md)
+- [Temporal memory](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/MEMORY_V2.md) · [Design notes](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/DESIGN_NOTES.md) · [Pitfalls](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/PITFALLS.md) · [Routine research](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/ROUTINE_MEMORY_RESEARCH.md)
+- [Local retrieval checks](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/LOCAL_EVAL.md) · [Upgrade and migration](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/UPGRADING.md) · [Changelog](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/CHANGELOG.md)
 
-[MIT License](LICENSE)
+[MIT License](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/LICENSE)

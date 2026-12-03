@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.2.0
 
 - Python hosts can opt in to semantic activity extraction after recording a turn.
   Episode search retains quoted evidence for starts, ends and ongoing activities,
