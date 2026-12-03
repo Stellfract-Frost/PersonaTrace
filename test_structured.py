@@ -5,6 +5,8 @@
 2. 校验失败时重试会把错误原文带回给模型（既有设计，防回归）。
 """
 
+import sys
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel
@@ -91,7 +93,6 @@ def test_timeout_is_forwarded_when_given():
 
 def test_llm_client_passes_the_budget_to_requests(monkeypatch):
     """chat(timeout=) 必须真的落到 requests.post，否则"可配超时"只是装饰。"""
-    import requests
     from personatrace.config import PersonaConfig
     from personatrace.llm_client import DEFAULT_HTTP_TIMEOUT, LLMClient
 
@@ -108,7 +109,8 @@ def test_llm_client_passes_the_budget_to_requests(monkeypatch):
         seen["timeout"] = timeout
         return FakeResp()
 
-    monkeypatch.setattr(requests, "post", fake_post)
+    http = SimpleNamespace(post=fake_post, exceptions=SimpleNamespace(RequestException=OSError))
+    monkeypatch.setitem(sys.modules, "requests", http)
     client = LLMClient(PersonaConfig(llm_api_key="k"))
 
     client.chat([{"role": "user", "content": "hi"}])
