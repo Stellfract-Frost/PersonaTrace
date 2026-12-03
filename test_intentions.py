@@ -164,11 +164,14 @@ def test_sweep_closes_overdue_after_grace():
     assert [row.status for row in store.list("u")] == ["expired"]
 
 
-def test_select_agenda_sweeps_expired_rows():
+def test_future_agenda_preview_keeps_current_intentions():
     store = IntentStore(":memory:", default_tz=TZ)
-    make(store, "交周报", dt(25), grace_s=86400)
+    item = make(store, "交周报", dt(25), grace_s=86400)
+    expected = store.select_agenda("u", now=dt(24, 12))
     assert store.select_agenda("u", now=dt(30, 12))["items"] == []
-    assert store.list("u", statuses=("active",)) == []
+    assert expected["items"][0]["id"] == item.id
+    assert store.select_agenda("u", now=dt(24, 12)) == expected
+    assert store.get(item.id).status == "active"
 
 
 def test_recurring_series_is_not_swept():

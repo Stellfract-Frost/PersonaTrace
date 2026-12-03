@@ -31,8 +31,9 @@ import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 _LAST_BACKEND_WARNING: Optional[str] = None
@@ -60,6 +61,24 @@ class MemoryBackend:
         self._ttl: Dict[str, float] = {}
         self._lock = threading.RLock()
 
+    @contextmanager
+    def transaction(self, *, rollback: bool = False):
+        with self._lock:
+            if not rollback:
+                yield
+                return
+            before = (
+                {key: value.copy() for key, value in self._h.items()},
+                self._kv.copy(),
+                {key: value.copy() for key, value in self._z.items()},
+                self._ttl.copy(),
+            )
+            try:
+                yield
+            except BaseException:
+                self._h, self._kv, self._z, self._ttl = before
+                raise
+
     def _alive(self, key: str) -> bool:
         exp = self._ttl.get(key)
         if exp is not None and exp <= time.time():
@@ -77,6 +96,10 @@ class MemoryBackend:
     def hgetall(self, key: str) -> Dict[str, str]:
         with self._lock:
             return dict(self._h.get(key, {}))
+
+    def hget(self, key: str, field: str) -> Optional[str]:
+        with self._lock:
+            return self._h.get(key, {}).get(field)
 
     def hincrby(self, key: str, field: str, amount: int = 1) -> int:
         with self._lock:
@@ -147,7 +170,10 @@ class MemoryBackend:
             return len(self._z.get(key, {}))
 
     # -- compare-and-swap / compare-and-delete --
-    def cas_hash(self, key: str, expected_version: int, mapping: Dict[str, Any]) -> bool:
+    def cas_hash(
+        self, key: str, expected_version: int, mapping: Dict[str, Any], *,
+        receipt: Optional[Tuple[str, str]] = None,
+    ) -> bool:
         """Atomically replace a hash only when its version field still matches.
 
         ``expected_version=0`` means "the record must not exist yet". This is
@@ -169,6 +195,8 @@ class MemoryBackend:
                 target[str(field_name)] = (
                     value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
                 )
+            if receipt:
+                self._h.setdefault(receipt[0], {})[receipt[1]] = "1"
             return True
 
     def compare_delete(self, key: str, expected: str) -> bool:
@@ -188,7 +216,7 @@ class SQLiteBackend:
       hash → t_hash(key, field, value)
       kv   → t_kv(key, value, expires_at)    支持 TTL，用于 lock / throttle
       zset → t_zset(key, member, score)
-    写入即提交（WAL），进程被杀也不会丢已返回的结论。
+    单条命令或一组逻辑写入在同一事务内提交（WAL）。
     """
 
     def __init__(self, path: str) -> None:
@@ -225,13 +253,34 @@ class SQLiteBackend:
             self._conn.close()
             raise
 
+    @contextmanager
+    def transaction(self):
+        """Hold the connection lock and commit at the outermost write."""
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield
+
+    @contextmanager
+    def read_transaction(self):
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            with self._conn:
+                self._conn.execute("BEGIN")
+                yield
+
     # -- hash --
     def hset(self, key: str, mapping: Dict[str, Any]) -> None:
         rows = [
             (key, str(f), v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
             for f, v in mapping.items()
         ]
-        with self._lock, self._conn:
+        with self.transaction():
             self._conn.executemany(
                 "INSERT INTO t_hash (key, field, value) VALUES (?, ?, ?) "
                 "ON CONFLICT(key, field) DO UPDATE SET value = excluded.value",
@@ -243,8 +292,13 @@ class SQLiteBackend:
             cur = self._conn.execute("SELECT field, value FROM t_hash WHERE key = ?", (key,))
             return {f: v for f, v in cur.fetchall()}
 
+    def hget(self, key: str, field: str) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM t_hash WHERE key=? AND field=?", (key, field)).fetchone()
+            return row[0] if row else None
+
     def hincrby(self, key: str, field: str, amount: int = 1) -> int:
-        with self._lock, self._conn:
+        with self.transaction():
             row = self._conn.execute(
                 "SELECT value FROM t_hash WHERE key = ? AND field = ?", (key, field)
             ).fetchone()
@@ -264,15 +318,17 @@ class SQLiteBackend:
         )
 
     def get(self, key: str) -> Optional[str]:
-        with self._lock, self._conn:
-            self._drop_expired(key)
-            row = self._conn.execute("SELECT value FROM t_kv WHERE key = ?", (key,)).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM t_kv WHERE key = ? AND (expires_at IS NULL OR expires_at > ?)",
+                (key, time.time()),
+            ).fetchone()
             return row[0] if row else None
 
     def set(self, key: str, value: Any, ttl: Optional[int] = None) -> None:
         payload = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         expires = time.time() + ttl if ttl else None
-        with self._lock, self._conn:
+        with self.transaction():
             self._conn.execute(
                 "INSERT INTO t_kv (key, value, expires_at) VALUES (?, ?, ?) "
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value, expires_at = excluded.expires_at",
@@ -282,7 +338,7 @@ class SQLiteBackend:
     def setnx(self, key: str, value: Any, ttl: Optional[int] = None) -> bool:
         payload = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         expires = time.time() + ttl if ttl else None
-        with self._lock, self._conn:
+        with self.transaction():
             self._drop_expired(key)
             cur = self._conn.execute(
                 "INSERT OR IGNORE INTO t_kv (key, value, expires_at) VALUES (?, ?, ?)",
@@ -293,7 +349,7 @@ class SQLiteBackend:
     # -- zset --
     def zadd(self, key: str, mapping: Dict[str, float]) -> None:
         rows = [(key, str(m), float(s)) for m, s in mapping.items()]
-        with self._lock, self._conn:
+        with self.transaction():
             self._conn.executemany(
                 "INSERT INTO t_zset (key, member, score) VALUES (?, ?, ?) "
                 "ON CONFLICT(key, member) DO UPDATE SET score = excluded.score",
@@ -310,7 +366,7 @@ class SQLiteBackend:
             return [(m, s) for m, s in cur.fetchall()]
 
     def ztrim_last(self, key: str, keep: int) -> None:
-        with self._lock, self._conn:
+        with self.transaction():
             total = self._conn.execute(
                 "SELECT COUNT(*) FROM t_zset WHERE key = ?", (key,)
             ).fetchone()[0]
@@ -323,7 +379,7 @@ class SQLiteBackend:
             )
 
     def zrem(self, key: str, *members: str) -> None:
-        with self._lock, self._conn:
+        with self.transaction():
             self._conn.executemany(
                 "DELETE FROM t_zset WHERE key = ? AND member = ?",
                 [(key, str(m)) for m in members],
@@ -336,50 +392,43 @@ class SQLiteBackend:
             ).fetchone()[0]
 
     # -- compare-and-swap / compare-and-delete --
-    def cas_hash(self, key: str, expected_version: int, mapping: Dict[str, Any]) -> bool:
+    def cas_hash(
+        self, key: str, expected_version: int, mapping: Dict[str, Any], *,
+        receipt: Optional[Tuple[str, str]] = None,
+    ) -> bool:
         rows = [
             (key, str(f), v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
             for f, v in mapping.items()
         ]
         expected = int(expected_version or 0)
-        with self._lock:
+        with self.transaction():
+            row = self._conn.execute(
+                "SELECT value FROM t_hash WHERE key = ? AND field = 'version'", (key,),
+            ).fetchone()
             try:
-                # BEGIN IMMEDIATE makes the read-check-write sequence atomic
-                # across processes, not just inside this Python process.
-                self._conn.execute("BEGIN IMMEDIATE")
-                row = self._conn.execute(
-                    "SELECT value FROM t_hash WHERE key = ? AND field = 'version'",
-                    (key,),
-                ).fetchone()
+                current = int(row[0]) if row else 0
+            except (TypeError, ValueError):
                 current = 0
-                if row is not None:
-                    try:
-                        current = int(row[0])
-                    except (TypeError, ValueError):
-                        current = 0
-                if current != expected:
-                    self._conn.rollback()
-                    return False
-                self._conn.executemany(
-                    "INSERT INTO t_hash (key, field, value) VALUES (?, ?, ?) "
-                    "ON CONFLICT(key, field) DO UPDATE SET value = excluded.value",
-                    rows,
-                )
-                self._conn.commit()
-                return True
-            except Exception:
-                self._conn.rollback()
-                raise
+            if current != expected:
+                return False
+            self._conn.executemany(
+                "INSERT INTO t_hash (key, field, value) VALUES (?, ?, ?) "
+                "ON CONFLICT(key, field) DO UPDATE SET value = excluded.value",
+                rows,
+            )
+            if receipt:
+                self.hset(receipt[0], {receipt[1]: "1"})
+            return True
 
     def compare_delete(self, key: str, expected: str) -> bool:
-        with self._lock, self._conn:
+        with self.transaction():
             cur = self._conn.execute(
                 "DELETE FROM t_kv WHERE key = ? AND value = ?", (key, expected)
             )
             return cur.rowcount == 1
 
     def delete(self, *keys: str) -> None:
-        with self._lock, self._conn:
+        with self.transaction():
             for k in keys:
                 self._conn.execute("DELETE FROM t_hash WHERE key = ?", (k,))
                 self._conn.execute("DELETE FROM t_kv WHERE key = ?", (k,))
@@ -407,6 +456,9 @@ class RedisBackend:
 
     def hgetall(self, key: str) -> Dict[str, str]:
         return self.r.hgetall(self.p + key)
+
+    def hget(self, key: str, field: str) -> Optional[str]:
+        return self.r.hget(self.p + key, field)
 
     def hincrby(self, key: str, field: str, amount: int = 1) -> int:
         return int(self.r.hincrby(self.p + key, field, amount))
@@ -448,18 +500,23 @@ class RedisBackend:
     local current = redis.call('HGET', KEYS[1], 'version')
     if not current then current = '0' end
     if current ~= ARGV[1] then return 0 end
-    for i = 2, #ARGV, 2 do
+    for i = 3, #ARGV, 2 do
         redis.call('HSET', KEYS[1], ARGV[i], ARGV[i + 1])
     end
+    if KEYS[2] then redis.call('HSET', KEYS[2], ARGV[2], '1') end
     return 1
     """
 
-    def cas_hash(self, key: str, expected_version: int, mapping: Dict[str, Any]) -> bool:
-        args: List[str] = [str(int(expected_version or 0))]
+    def cas_hash(
+        self, key: str, expected_version: int, mapping: Dict[str, Any], *,
+        receipt: Optional[Tuple[str, str]] = None,
+    ) -> bool:
+        keys = [self.p + key] + ([self.p + receipt[0]] if receipt else [])
+        args: List[str] = [str(int(expected_version or 0)), receipt[1] if receipt else ""]
         for field_name, value in mapping.items():
             args.append(str(field_name))
             args.append(value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
-        return bool(self.r.eval(self._CAS_SCRIPT, 1, self.p + key, *args))
+        return bool(self.r.eval(self._CAS_SCRIPT, len(keys), *keys, *args))
 
     def compare_delete(self, key: str, expected: str) -> bool:
         script = (
@@ -544,6 +601,7 @@ GC_AT = 0.05                    # 保留率低于此值才允许回收
 GC_MAX_HITS = 1                 # 只被提过一次的才回收（重复出现过的留着）
 MENTION_RAW_LIMIT = 300         # 第三方记录里的原话上限
 MENTION_STABILITY_FACTOR = 0.4  # 二手信息失真快：稳定度打 4 折
+MAX_EXPAND = 5                  # 回表深度上限，对齐 MCP tool schema 与 HTTP 层的 ge=0,le=5
 DEFAULT_PINNED_CATEGORIES = ("boundaries", "constraints", "identity")
 MAX_BELIEF_VERSIONS = 200       # per-belief transaction-time history budget
 CAS_RETRIES = 8                 # optimistic replay attempts on a version conflict
@@ -564,6 +622,31 @@ def retention(stability: float, days: float) -> float:
     if days <= 0:
         return 1.0
     return math.exp(-days / max(1e-6, stability))
+
+
+def normalize_expand(value: Any) -> int:
+    """把调用方的 expand 收敛成 [0, MAX_EXPAND] 的整数原文条数。
+
+    三个入口（MCP / HTTP / 脚本）以前各转各的：``int(args["expand"])`` 让负数
+    漏进来，而 ``evidence[-max(1, -1):]`` 会把 -1 变成"取最后 1 条" —— 一个
+    明确说"不要回表"的调用静默拿到了原文；超出 schema 上限的正数也不报错，
+    只是悄悄多读几条。这里统一收口：越界钳制、错类型报错、0 就是 0。
+    """
+    if value is None or value == "":
+        return 0
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, (int, float)):
+        depth = int(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        try:
+            depth = int(float(text)) if ("." in text or "e" in text.lower()) else int(text)
+        except ValueError as exc:
+            raise ValueError(f"expand 必须是整数：{value!r}") from exc
+    else:
+        raise ValueError(f"expand 类型不支持：{type(value).__name__}")
+    return max(0, min(MAX_EXPAND, depth))
 
 
 def _bigrams(text: Any) -> set:
@@ -655,6 +738,8 @@ class Belief:
     time_raw: str = ""                   # 原话，回填错了能查、能回滚
     version: int = 0
     evidence: List[str] = field(default_factory=list)
+    routine_id: str = ""
+    superseded_by: str = ""
 
     def retention_now(self, now: Optional[float] = None) -> float:
         now = now if now is not None else time.time()
@@ -677,6 +762,7 @@ class Belief:
             "time_raw": self.time_raw,
             "reasoning": self.reasoning,
             "version": self.version, "evidence": json.dumps(self.evidence, ensure_ascii=False),
+            "routine_id": self.routine_id, "superseded_by": self.superseded_by,
         }
 
     @classmethod
@@ -705,12 +791,16 @@ class Belief:
             time_raw=raw.get("time_raw", ""),
             version=int(num("version", 0)),
             evidence=json.loads(raw.get("evidence") or "[]"),
+            routine_id=raw.get("routine_id", ""),
+            superseded_by=raw.get("superseded_by", ""),
         )
 
 
-def belief_id(user_id: str, track: str, category: str, label: str) -> str:
+def belief_id(user_id: str, track: str, category: str, label: str, *, routine_id: str = "") -> str:
     """确定性主键：同一条结论永远落到同一个 id，写入天然幂等。"""
     key = f"{user_id}:{track}:{category}:{label.lower().strip()}"
+    if routine_id:
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps([user_id, track, category, label.lower().strip(), routine_id])))
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, key))
 
 
@@ -726,6 +816,10 @@ def legacy_evidence_key(user_id: str, eid: str) -> str:
 
 class Conflict(Exception):
     """版本冲突：说明有人在你之前写过了，需要重放。"""
+
+
+class SupersededBelief(ValueError):
+    """A replacement requires an explicit correction to restore the prior belief."""
 
 
 class Guard:
@@ -763,7 +857,13 @@ class Guard:
 class MemoryV2:
     """时序人格记忆内核。所有写操作幂等，所有读操作带时间维度。"""
 
-    def __init__(self, backend: Any = None, user_id: str = "default_user", db_path: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        backend: Any = None,
+        user_id: str = "default_user",
+        db_path: Optional[str] = None,
+        evidence_resolver: Optional[Callable[[str, str], str]] = None,
+    ) -> None:
         if backend is not None:
             self.b, self.mode = backend, "injected"
         else:
@@ -777,6 +877,11 @@ class MemoryV2:
             )
         self.user_id = uid
         self.guard = Guard(self.b)
+        # 证据 id 的第二跳：L0 原文不一定落在本内核里。合并层会写
+        # evidence_id=episode_id 而不复制原文（原文只存一次），这时回表
+        # 必须能按 id 找到那轮原始对话。签名 (user_id, evidence_id) -> text，
+        # 由上层注入，内核不 import episodes（分层不倒挂）。
+        self.evidence_resolver = evidence_resolver
 
     def _acquire_with_retry(self, attempts: int = 5, base_delay: float = 0.02) -> str:
         """抢写锁：冲突时短退避重放（文档承诺的「冲突即重放」，之前只抛不重试）。"""
@@ -790,6 +895,22 @@ class MemoryV2:
                 time.sleep(delay)
                 delay *= 2
         raise Conflict(f"lock busy for {self.user_id}")
+
+    @contextmanager
+    def _belief_write(self, *, replace: bool = False):
+        if isinstance(self.b, SQLiteBackend):
+            with self.b.transaction():
+                yield
+            return
+        if isinstance(self.b, MemoryBackend):
+            with self.b.transaction(rollback=replace):
+                yield
+            return
+        self._acquire_with_retry()
+        try:
+            yield
+        finally:
+            self.guard.release(self.user_id)
 
     # -- key 命名 --
     def _bk(self, bid: str) -> str:
@@ -821,7 +942,7 @@ class MemoryV2:
         total = self.b.zcard(self._hk(bid))
         if total <= MAX_BELIEF_VERSIONS:
             return
-        pairs = self.b.zrangebyscore(self._hk(bid), 0, float("inf"))
+        pairs = self.b.zrangebyscore(self._hk(bid), float("-inf"), float("inf"))
         for member, _score in pairs[: total - MAX_BELIEF_VERSIONS]:
             self.b.delete(self._hvk(bid, member))
             self.b.zrem(self._hk(bid), member)
@@ -845,7 +966,7 @@ class MemoryV2:
         self._record_version(old)
 
     def _known_belief(self, bid: str, known_as_of: float) -> Optional[Belief]:
-        pairs = self.b.zrangebyscore(self._hk(bid), 0, known_as_of)
+        pairs = self.b.zrangebyscore(self._hk(bid), float("-inf"), known_as_of)
         if not pairs:
             return None
         # Version order is transaction order. recorded_at can be backdated by
@@ -869,6 +990,10 @@ class MemoryV2:
         """
         raw = self.b.hgetall(self._bk(bid))
         current = Belief.from_hash(raw) if raw else None
+        # state() holds a snapshot on these backends. If the newest version
+        # was already known at the cutoff, history cannot supersede it.
+        if isinstance(self.b, (SQLiteBackend, MemoryBackend)) and current and current.recorded_at_ts <= known_as_of:
+            return current
         if self.b.zcard(self._hk(bid)) > 0:
             seen = self._known_belief(bid, known_as_of)
             # The current row is written just before its history snapshot. If
@@ -895,7 +1020,7 @@ class MemoryV2:
         T predates the revival. If the newest known window starts after T, walk
         the transaction history back to the newest window that contains T.
         """
-        pairs = self.b.zrangebyscore(self._hk(bid), 0, known_as_of)
+        pairs = self.b.zrangebyscore(self._hk(bid), float("-inf"), known_as_of)
         if not pairs:
             return None
         versions: List[tuple[int, Belief]] = []
@@ -938,6 +1063,9 @@ class MemoryV2:
         time_raw: Any = _UNSET,
         revive: bool = True,
         ts: Optional[float] = None,
+        routine_id: str = "",
+        supersedes: str = "",
+        observation_id: str = "",
     ) -> Belief:
         ts = ts if ts is not None else time.time()
         label = (label or "").strip()
@@ -946,23 +1074,55 @@ class MemoryV2:
                 "label must be a non-empty string: empty labels collapse every "
                 "observation into one record (same id, hits accumulating)."
             )
-        bid = belief_id(self.user_id, track, category, label)
-        self._acquire_with_retry()
-        try:
+        bid = belief_id(self.user_id, track, category, label, routine_id=routine_id)
+        if supersedes and not isinstance(self.b, (SQLiteBackend, MemoryBackend)):
+            raise ValueError("Replacing a belief requires the SQLite or in-memory backend")
+        with self._belief_write(replace=bool(supersedes)):
+            receipt = (f"belief-deliveries:{self.user_id}:{bid}", observation_id) if observation_id else None
+            if receipt and supersedes and self.b.hget(*receipt):
+                saved = self.b.hgetall(self._bk(bid))
+                if not saved:
+                    raise ValueError("The previously delivered correction is no longer stored")
+                return Belief.from_hash(saved)
+            if supersedes:
+                prior_data = self.b.hgetall(self._bk(supersedes))
+                if not prior_data or supersedes == bid:
+                    raise ValueError("supersedes must be a different belief owned by this user")
+                prior = Belief.from_hash(prior_data)
+                if (prior.category, prior.track, prior.routine_id) != (category, track, routine_id):
+                    raise ValueError("replacement must have the same category, track and routine")
+                if prior.superseded_by == bid and prior.invalid_at_ts is not None and ts >= prior.invalid_at_ts:
+                    successor = self.b.hgetall(self._bk(bid))
+                    if successor:
+                        return Belief.from_hash(successor)
+                if prior.invalid_at_ts is not None or ts < max(prior.valid_from_ts, prior.last_support_ts):
+                    raise ValueError("supersedes must name an active belief at the time of the correction")
+                target = self.b.hgetall(self._bk(bid))
+                if target and target.get("invalid_at_ts") and (
+                    not revive or ts < float(target["invalid_at_ts"])
+                ):
+                    raise ValueError("replacement must take effect after its previous invalidation")
+                if not self.invalidate(supersedes, ts=ts, recorded_at=ts, superseded_by=bid):
+                    raise Conflict(f"Could not replace {supersedes}")
             for attempt in range(CAS_RETRIES):
                 raw = self.b.hgetall(self._bk(bid))
                 old_version = 0
                 previous_recorded = 0.0
-                timeline_score = ts
                 if raw:
+                    belief = Belief.from_hash(raw)
+                    if receipt and (
+                        self.b.hget(*receipt)
+                        or (not supersedes and evidence_id and evidence_id in belief.evidence and not evidence_text)
+                    ):
+                        return belief
+                    if belief.superseded_by and not supersedes:
+                        raise SupersededBelief(f"Belief {bid} was replaced by {belief.superseded_by}")
                     self._backfill_base(bid, raw)
                     try:
                         old_version = int(raw.get("version") or 0)
                     except (TypeError, ValueError):
                         old_version = 0
-                    belief = Belief.from_hash(raw)
                     previous_recorded = belief.recorded_at_ts
-                    timeline_score = belief.valid_from_ts
                     r = belief.retention_now(ts)
                     belief.stability = reinforce(
                         belief.stability,
@@ -973,8 +1133,6 @@ class MemoryV2:
                     belief.confidence = min(0.99, belief.confidence + 0.02 * (1.0 - r))
                     belief.hits += 1
                     belief.last_support_ts = ts
-                    if evidence_id and evidence_id not in belief.evidence:
-                        belief.evidence.append(evidence_id)
                     if reasoning:
                         belief.reasoning = reasoning
                     # A caller that passes the field can clear it; one that
@@ -997,7 +1155,7 @@ class MemoryV2:
                         belief.status = "active"
                         belief.valid_from_ts = ts
                         belief.invalid_at_ts = None
-                        timeline_score = min(timeline_score, ts)
+                        belief.superseded_by = ""
                 else:
                     initial_due = None if due_at_ts is _UNSET else (due_at_ts or None)
                     initial_kind = "none" if time_kind is _UNSET else (time_kind or "none")
@@ -1009,15 +1167,23 @@ class MemoryV2:
                         last_support_ts=ts, valid_from_ts=ts,
                         recorded_at_ts=ts, dimension=dimension, reasoning=reasoning,
                         due_at_ts=initial_due, time_kind=initial_kind, time_raw=initial_raw,
-                        evidence=[evidence_id] if evidence_id else [],
+                        routine_id=routine_id,
                     )
 
                 # L0：原文只存一次，检索时不碰它（这是成本优势的来源）
-                eid = ""
-                if evidence_text:
-                    eid = evidence_id or f"{bid}:{int(ts * 1000)}:{old_version + 1}"
-                    if eid not in belief.evidence:
-                        belief.evidence.append(eid)
+                eid = evidence_id or ""
+                quote = evidence_text[:EVIDENCE_RAW_LIMIT]
+                store_quote = bool(quote)
+                if quote:
+                    original = self.b.hget(evidence_key(self.user_id, bid, eid), "raw_text") if raw and eid else None
+                    if not eid or (raw and original != quote):
+                        # An existing external reference or an earlier quote must
+                        # keep its historical meaning, even after the raw quote was pruned.
+                        eid = f"{bid}:{int(ts * 1000)}:{old_version + 1}"
+                    elif original == quote:
+                        store_quote = False
+                if eid and eid not in belief.evidence:
+                    belief.evidence.append(eid)
                 # 证据列表要有上限：长期运行的宿主机（QQ 群）会无限 append，
                 # 每次 to_hash 都要重新序列化整张表，而且 L0 原文只增不删。
                 if len(belief.evidence) > MAX_EVIDENCE:
@@ -1027,17 +1193,18 @@ class MemoryV2:
 
                 belief.version = old_version + 1
                 belief.recorded_at_ts = max(ts, previous_recorded)
-                if not self.b.cas_hash(self._bk(bid), old_version, belief.to_hash()):
+                receipt_args = {"receipt": receipt} if receipt else {}
+                if not self.b.cas_hash(self._bk(bid), old_version, belief.to_hash(), **receipt_args):
                     # Someone wrote between our read and our CAS (usually a
                     # guard lock that expired). Re-read and replay; never
                     # overwrite their version with our stale copy.
                     time.sleep(min(0.05, 0.002 * (attempt + 1)))
                     continue
 
-                if eid:
+                if store_quote:
                     record = {
                         "belief_id": bid, "ts": ts,
-                        "raw_text": evidence_text[:EVIDENCE_RAW_LIMIT],
+                        "raw_text": quote,
                     }
                     self.b.hset(evidence_key(self.user_id, bid, eid), record)
                     # Keep the old key populated for readers of older
@@ -1046,11 +1213,10 @@ class MemoryV2:
                     if not legacy or legacy.get("belief_id") == bid:
                         self.b.hset(legacy_evidence_key(self.user_id, eid), record)
                 self._record_version(belief)
-                self.b.zadd(self._tl, {bid: timeline_score})
+                if not raw:
+                    self.b.zadd(self._tl, {bid: ts})
                 return belief
             raise Conflict(f"CAS failed after {CAS_RETRIES} attempts for {bid}")
-        finally:
-            self.guard.release(self.user_id)
 
     # -- 失效：不删除，只打时间戳（Graphiti 原则） --
     def invalidate(
@@ -1060,6 +1226,7 @@ class MemoryV2:
         status: str = "deprecated",
         *,
         recorded_at: Optional[float] = None,
+        superseded_by: str = "",
     ) -> bool:
         """Invalidate a belief and record a new transaction-time version.
 
@@ -1071,8 +1238,7 @@ class MemoryV2:
         now = time.time()
         valid_to = ts if ts is not None else now
         txn_time = recorded_at if recorded_at is not None else now
-        self._acquire_with_retry()
-        try:
+        with self._belief_write():
             for attempt in range(CAS_RETRIES):
                 raw = self.b.hgetall(self._bk(bid))
                 if not raw:
@@ -1085,6 +1251,8 @@ class MemoryV2:
                 belief = Belief.from_hash(raw)
                 previous_recorded = belief.recorded_at_ts
                 belief.status = status
+                if superseded_by:
+                    belief.superseded_by = superseded_by
                 if belief.invalid_at_ts is None:
                     belief.invalid_at_ts = valid_to
                 else:
@@ -1100,8 +1268,6 @@ class MemoryV2:
                 self._record_version(belief)
                 return True
             raise Conflict(f"CAS failed after {CAS_RETRIES} attempts for {bid}")
-        finally:
-            self.guard.release(self.user_id)
 
     # -- 彻底删除：用户行使删除权（与 invalidate 的分工：一个留痕，一个抹掉） --
     def purge(self, user_id: Optional[str] = None) -> int:
@@ -1114,7 +1280,7 @@ class MemoryV2:
         if not uid:
             raise ValueError("purge requires a non-empty user_id")
         removed = 0
-        for bid, _score in list(self.b.zrangebyscore(f"timeline:{uid}", 0, float("inf"))):
+        for bid, _score in list(self.b.zrangebyscore(f"timeline:{uid}", float("-inf"), float("inf"))):
             raw = self.b.hgetall(f"belief:{uid}:{bid}")
             if raw:
                 try:
@@ -1124,10 +1290,10 @@ class MemoryV2:
                 for eid in evidence_ids:
                     self._delete_evidence(uid, bid, eid)
                 removed += 1
-            for member, _score in list(self.b.zrangebyscore(f"history:{uid}:{bid}", 0, float("inf"))):
+            for member, _score in list(self.b.zrangebyscore(f"history:{uid}:{bid}", float("-inf"), float("inf"))):
                 self.b.delete(f"history:{uid}:{bid}:{member}")
-            self.b.delete(f"history:{uid}:{bid}", f"belief:{uid}:{bid}")
-        for mid, _score in list(self.b.zrangebyscore(f"mentions:{uid}", 0, float("inf"))):
+            self.b.delete(f"history:{uid}:{bid}", f"belief:{uid}:{bid}", f"belief-deliveries:{uid}:{bid}")
+        for mid, _score in list(self.b.zrangebyscore(f"mentions:{uid}", float("-inf"), float("inf"))):
             self.b.delete(f"mention:{uid}:{mid}")
         self.b.delete(
             f"timeline:{uid}", f"behavior:{uid}", f"fence:{uid}", f"lock:{uid}", f"mentions:{uid}"
@@ -1142,6 +1308,8 @@ class MemoryV2:
         include_invalidated: bool = False,
         expand: int = 0,
         known_as_of: Optional[float] = None,
+        *,
+        belief_ids: Optional[Iterable[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Return beliefs valid at ``as_of`` as the system knew them then.
 
@@ -1151,29 +1319,38 @@ class MemoryV2:
         that date", which is the old valid-time-only behaviour.
         """
         as_of = as_of if as_of is not None else time.time()
+        expand = normalize_expand(expand)
         # Read at a tiny tolerance: datetime.timestamp() rounds to microseconds,
         # so a write can appear a fraction of a microsecond after its own read.
         read_as_of = as_of + RECORDED_AT_EPSILON
         known = (known_as_of if known_as_of is not None else as_of) + RECORDED_AT_EPSILON
-        rows = self.b.zrangebyscore(self._tl, 0, read_as_of)
+        snapshot = nullcontext()
+        if isinstance(self.b, SQLiteBackend):
+            snapshot = self.b.read_transaction()
+        elif isinstance(self.b, MemoryBackend):
+            snapshot = self.b.transaction()
         out: List[Dict[str, Any]] = []
-        for bid, _score in rows:
-            if known_as_of is not None:
-                belief = self._valid_belief_at(bid, known, read_as_of)
-                if belief is None:
+        with snapshot:
+            ids = dict.fromkeys(belief_ids) if belief_ids is not None else (
+                # Legacy writers sometimes replaced the timeline score with a
+                # later activation date. The retained version determines validity.
+                bid for bid, _score in self.b.zrangebyscore(self._tl, float("-inf"), float("inf"))
+            )
+            for bid in ids:
+                if known_as_of is not None:
+                    belief = self._valid_belief_at(bid, known, read_as_of)
+                    if belief is None:
+                        belief = self._belief_at(bid, known)
+                else:
                     belief = self._belief_at(bid, known)
-            else:
-                belief = self._belief_at(bid, known)
-            if belief is None:
-                continue
-            if belief.valid_from_ts > read_as_of:
-                continue
-            if belief.invalid_at_ts and belief.invalid_at_ts <= read_as_of and not include_invalidated:
-                continue          # 那个时刻它已经失效（审计时可用 include_invalidated 打开）
-            r = retention(belief.stability, (as_of - belief.last_support_ts) / 86400.0)
-            if not include_archived and r < ARCHIVE_AT:
-                continue          # 归档区：保留但不参与取用
-            out.append(self._view(belief, as_of, r, expand=expand))
+                if belief is None or belief.valid_from_ts > read_as_of:
+                    continue
+                if belief.invalid_at_ts and belief.invalid_at_ts <= read_as_of and not include_invalidated:
+                    continue      # 已失效的记录仍可用 include_invalidated 审计
+                r = retention(belief.stability, (as_of - belief.last_support_ts) / 86400.0)
+                if not include_archived and r < ARCHIVE_AT:
+                    continue      # 归档区保留记录，召回时跳过
+                out.append(self._view(belief, as_of, r, expand=expand))
         out.sort(key=lambda x: -x["effective_confidence"])
         return out
 
@@ -1189,6 +1366,7 @@ class MemoryV2:
         *,
         query: Optional[str] = None,
         known_as_of: Optional[float] = None,
+        routine_ids: Optional[Iterable[str]] = None,
     ) -> Dict[str, Any]:
         """Rank beliefs by relevance and retention.
 
@@ -1198,9 +1376,19 @@ class MemoryV2:
         scoring is still optional; lexical works with the standard library.
         """
         as_of = as_of if as_of is not None else time.time()
-        pool = self.state(as_of=as_of, expand=expand, known_as_of=known_as_of)
+        expand = normalize_expand(expand)
+        # 负数 k 以前会算出空结果集却看不出原因；这里夹到 0，k=0 仍然按原设计
+        # 返回空列表（MCP 层另把 k 钳到 >=1）。
+        k = max(0, int(k))
+        # 排序只需要标签层。以前把 expand 直接透传给 state()，等于为整个池子
+        # （生产库里可能上千条）读一遍 L0，最后却只返回 k 条；expand 越大越慢，
+        # 撞上 MCP 的 8s 超时就只剩 memory_timeout，观感正好是"加了 expand 反而
+        # 什么都没有"。现在只对入选的行回表。
+        pool = self.state(as_of=as_of, expand=0, known_as_of=known_as_of)
+        if routine_ids is not None:
+            allowed = set(routine_ids)
+            pool = [row for row in pool if not row.get("routine_id") or row["routine_id"] in allowed]
         pinned = [x for x in pool if x["category"] in pinned_categories]
-        rest = [x for x in pool if x["category"] not in pinned_categories]
         pinned.sort(key=lambda row: (
             -float(row.get("effective_confidence", 0.0)),
             -float(row.get("retention", 0.0)),
@@ -1211,6 +1399,8 @@ class MemoryV2:
         # constant independent of the query.
         pinned_budget = max(1, int(k) // 2) if int(k) > 0 else 0
         pinned = pinned[:pinned_budget]
+        pinned_ids = {row["id"] for row in pinned}
+        rest = [row for row in pool if row["id"] not in pinned_ids]
 
         qv = list(query_vec) if query_vec is not None else None
         qtext = (query or "").strip().lower()
@@ -1244,11 +1434,13 @@ class MemoryV2:
         scored.sort(key=lambda x: -x[0])
         picked = pinned + [it for _, it in scored[: max(0, k - len(pinned))]]
         hidden = [it for _, it in scored[max(0, k - len(pinned)):]]
+        # 回表只对真正返回的行做，量级从 O(池子) 降到 O(k)。
+        shown = self.enrich(picked, expand=expand) if expand else picked
         return {
-            "shown": picked,
+            "shown": shown,
             # Aliases shared with the outer ranker. ``pinned_count`` was the
             # only spelling before; probes that used rank() expected a list.
-            "pinned": pinned,
+            "pinned": shown[: len(pinned)],
             "cross": [],
             "hidden": hidden,
             "hidden_count": len(hidden),
@@ -1260,34 +1452,72 @@ class MemoryV2:
             "backend": self.mode,
         }
 
-    def _evidence_snippets(self, belief: Belief, limit: int = 2, max_chars: int = 200) -> List[str]:
-        """回表：只在命中后才读原文。这是"表层检索不碰具体语句"的兑现点。"""
-        out: List[str] = []
-        for eid in reversed(belief.evidence[-max(1, limit):]):
-            raw = self.b.hgetall(evidence_key(self.user_id, belief.id, eid))
+    def _evidence_read(
+        self, bid: str, evidence: List[str], limit: int = 2, max_chars: int = 200,
+    ) -> Tuple[List[str], int]:
+        """回表：只在命中后才读原文。返回 (原文片段, 读不到原文的条数)。
+
+        第二项是刻意加的：L0 原文可能根本没写过（observe 只给了 label）、
+        被 MAX_EVIDENCE 淘汰时已连带删除、或来自只迁移了标签层的旧库。
+        以前这些情况一律返回 []，调用方分不清"本来就没有原话"和"回表没生效"，
+        于是 expand 看起来像被静默忽略了。
+        """
+        texts: List[str] = []
+        missing = 0
+        for eid in reversed(evidence[-max(1, limit):]):
+            raw = self.b.hgetall(evidence_key(self.user_id, bid, eid))
             if not raw:
                 # Records written before the per-belief key still resolve.
                 raw = self.b.hgetall(legacy_evidence_key(self.user_id, eid))
+                if raw.get("belief_id") not in (None, bid):
+                    raw = {}
             text = (raw or {}).get("raw_text", "")
+            if not text:
+                # Second hop: the id may be an episode id (the merged layer
+                # links provenance instead of copying the turn into L0). This
+                # is the Graphiti shape — fact -> episode -> verbatim payload —
+                # and it keeps "raw text is stored exactly once" intact.
+                text = self._resolve_evidence(eid)
             if text:
-                out.append(text[:max_chars])
-        return out
+                texts.append(text[:max_chars])
+            else:
+                missing += 1
+        return texts, missing
+
+    def _resolve_evidence(self, evidence_id: str) -> str:
+        """Ask the injected resolver for one evidence payload; never raise.
+
+        回表是读路径上最不该炸的地方：一个坏 episode、一个跨用户 id，
+        都不该让整个 state()/recall() 失败。失败按"缺失"计（会体现在
+        evidence_missing 上），同时留一条 debug 日志，不静默也不致命。
+        """
+        resolver = self.evidence_resolver
+        if resolver is None or not evidence_id:
+            return ""
+        try:
+            text = resolver(self.user_id, evidence_id)
+        except Exception:
+            logger.debug("evidence resolver failed for %s", evidence_id, exc_info=True)
+            return ""
+        if not isinstance(text, str):
+            return ""
+        return text.strip()
+
+    def _evidence_snippets(self, belief: Belief, limit: int = 2, max_chars: int = 200) -> List[str]:
+        """回表：只在命中后才读原文。这是"表层检索不碰具体语句"的兑现点。"""
+        return self._evidence_read(belief.id, belief.evidence, limit=limit, max_chars=max_chars)[0]
 
     def enrich(self, rows: Iterable[Dict[str, Any]], expand: int = 1) -> List[Dict[str, Any]]:
         """Add L0/context only to rows that survived the ranking budget."""
+        expand = normalize_expand(expand)
         if not expand:
             return list(rows)
         out: List[Dict[str, Any]] = []
         for row in rows:
             item = dict(row)
-            raw = self.b.hgetall(self._bk(str(item.get("id", ""))))
-            if not raw:
-                out.append(item)
-                continue
-            belief = Belief.from_hash(raw)
-            item["reasoning"] = belief.reasoning
-            item["evidence_count"] = len(belief.evidence)
-            item["evidence_texts"] = self._evidence_snippets(belief, limit=expand)
+            texts, missing = self._evidence_read(str(item.get("id", "")), item.get("evidence", []), limit=expand)
+            item["evidence_texts"] = texts
+            item["evidence_missing"] = missing
             out.append(item)
         return out
 
@@ -1313,13 +1543,22 @@ class MemoryV2:
             "time_kind": belief.time_kind,
             "time_raw": belief.time_raw,
             "hits": belief.hits,
-            "evidence": belief.evidence[-5:],
+            "evidence": belief.evidence[-MAX_EXPAND:],
             "needs_review": r < 0.5 or (due_in is not None and due_in < 3),
         }
+        # Layer 2（语境）：belief 已经在内存里，带上 reasoning 不额外读盘，
+        # 所以不再挂在 expand 上 —— 否则"想知道为什么记这条"必须连原文一起买。
+        view["reasoning"] = belief.reasoning
+        view["evidence_count"] = len(belief.evidence)   # 让模型知道背后有几条原话
+        if belief.routine_id:
+            view["routine_id"] = belief.routine_id
+        if belief.superseded_by:
+            view["superseded_by"] = belief.superseded_by
         if expand:
-            view["reasoning"] = belief.reasoning          # 为什么存这条（语境）
-            view["evidence_count"] = len(belief.evidence)
-            view["evidence_texts"] = self._evidence_snippets(belief, limit=expand)
+            # Layer 3（原文）：每条都要多读一次 L0，这才是真正的成本，仍然按需。
+            texts, missing = self._evidence_read(belief.id, belief.evidence, limit=expand)
+            view["evidence_texts"] = texts
+            view["evidence_missing"] = missing           # >0：原文没落库或已被淘汰
         return view
 
     # -- 行为序列 + 下一步预测（纯统计，可解释） --
@@ -1465,7 +1704,7 @@ class MemoryV2:
         """
         now = time.time()
         scanned = removed = evidence_rows = 0
-        for bid, _score in list(self.b.zrangebyscore(self._tl, 0, float("inf"))):
+        for bid, _score in list(self.b.zrangebyscore(self._tl, float("-inf"), float("inf"))):
             raw = self.b.hgetall(self._bk(bid))
             if not raw:
                 continue
@@ -1473,18 +1712,22 @@ class MemoryV2:
             belief = Belief.from_hash(raw)
             if belief.retention_now(now) >= threshold or belief.hits > max_hits:
                 continue
-            removed += 1
-            evidence_rows += len(belief.evidence)
             if dry_run:
+                removed += 1
+                evidence_rows += len(belief.evidence)
                 continue
-            for eid in belief.evidence:
-                self._delete_evidence(self.user_id, bid, eid)
-            for member, _score in list(
-                self.b.zrangebyscore(self._hk(bid), 0, float("inf"))
-            ):
-                self.b.delete(self._hvk(bid, member))
-            self.b.delete(self._hk(bid), self._bk(bid))
-            self.b.zrem(self._tl, bid)
+            with self._belief_write():
+                # A new observation may have made this entry ineligible since the scan.
+                if self.b.hgetall(self._bk(bid)) != raw:
+                    continue
+                for eid in belief.evidence:
+                    self._delete_evidence(self.user_id, bid, eid)
+                for member, _score in self.b.zrangebyscore(self._hk(bid), float("-inf"), float("inf")):
+                    self.b.delete(self._hvk(bid, member))
+                self.b.delete(self._hk(bid), self._bk(bid), f"belief-deliveries:{self.user_id}:{bid}")
+                self.b.zrem(self._tl, bid)
+                removed += 1
+                evidence_rows += len(belief.evidence)
         return {"scanned": scanned, "removed": removed, "evidence": evidence_rows}
 
     def overview(self) -> Dict[str, int]:

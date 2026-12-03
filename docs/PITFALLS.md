@@ -149,11 +149,12 @@ session date alone is not enough.
   to an absolute date" changed none of 20 questions because the date was never
   in the context.
 
-## 12. Current score (honest version)
+## 12. Earlier evaluation
 
-LongMemEval_s, 500 questions, MergedMemory episode layer with in-library
-reranking, k=10 sessions, 12,000 chars per session, assistant replies clipped to
-200 chars, thinking enabled:
+The historical LongMemEval_s summary combined 470 results from the original
+500-question run with 30 rerun and rejudged preference answers. The episode
+configuration used in-library reranking, up to 10 sessions, and 12,000
+characters per session. See the [current results and method](LONGMEMEVAL.md).
 
 | Judge | Correct | Accuracy |
 |---|---:|---:|

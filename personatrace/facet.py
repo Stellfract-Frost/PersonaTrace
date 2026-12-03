@@ -22,7 +22,11 @@ from zoneinfo import ZoneInfo
 DEFAULT_TZ = "Asia/Shanghai"
 
 TIME_INTENT = re.compile(
-    r"几号|哪天|什么时候|截止|deadline|ddl|日程|安排|到期|之前|之后"
+    # 只收"在问时间"的词。别加 下个月/这周/周末 这类窗口词：实测（200 belief
+    # × 50 query fixture）会让 recall@3 从 62.0% 掉到 60.0%，因为 time_bucket
+    # 按"离现在最近的到期"排序、完全不看 query，一开桶就把最近的 due 顶到前三，
+    # 把真正该命中的条目挤走。过去窗口同理（bucket 只装未来 due/range）。
+    r"几号|哪天|什么时候|什么时间|多久|多长时间|截止|deadline|ddl|日程|安排|到期|之前|之后"
     # English temporal expressions. Without these the facet never opens on an
     # English query, so "how many days between X and Y" gets no time bucket.
     r"|how many (?:day|week|month|year)s?"
@@ -157,6 +161,12 @@ def humanize_due(
         weekday_en = local.strftime("%A")
         if kind == "range" and raw:
             return f"by {raw} ({date_text}, {weekday_en})"
+        if kind == "past" and delta_days <= 0:
+            # A past event is narrative, not a missed deadline: "overdue 7 days"
+            # reads as a broken commitment and the model repeats it verbatim.
+            if delta_days == 0:
+                return f"happened today ({date_text}, {weekday_en})"
+            return f"happened {abs(delta_days)} days ago ({date_text}, {weekday_en})"
         if delta_days == 0:
             return f"due today ({date_text}, {weekday_en})"
         if delta_days == 1:
@@ -170,6 +180,11 @@ def humanize_due(
     weekday = "周" + "一二三四五六日"[local.weekday()]
     if kind == "range" and raw:
         return f"截止 {raw}（{date_text}，{weekday}）"
+    if kind == "past" and delta_days <= 0:
+        # 叙事不是逾期：说"已过期 7 天"会让模型把过去的事讲成没做到的事。
+        if delta_days == 0:
+            return f"发生在 今天（{date_text}，{weekday}）"
+        return f"发生在 {abs(delta_days)} 天前（{date_text}，{weekday}）"
     if delta_days == 0:
         return f"截止 今天（{date_text}，{weekday}）"
     if delta_days == 1:

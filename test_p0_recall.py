@@ -21,12 +21,26 @@ def test_pinned_always_kept_and_budget_accounted():
     assert result["hidden_count"] >= 0
 
 
+def test_unpinned_constraints_still_rank_and_count_toward_hidden():
+    rows = [
+        {"id": str(i), "category": "constraints", "label": label, "confidence": confidence}
+        for i, (label, confidence) in enumerate([
+            ("消息默认用中文", .99), ("称呼我小王", .98), ("排练时只给摘要", .97),
+        ])
+    ]
+    for budget in (0, 1, 4):
+        ranked = rank(rows, "排练时只给摘要", k=budget)
+        assert len(ranked["pinned"] + ranked["shown"]) == min(budget, len(rows))
+        assert ranked["hidden_count"] == max(0, len(rows) - budget)
+    assert rank(rows, "排练时只给摘要", k=4)["shown"][0]["id"] == "2"
+
+
 def test_pinned_is_capped_and_leaves_room_for_query():
     result = rank(ROWS, "住哪儿", k=2)
     assert len(result["pinned"]) == 1      # max(1, k // 2)
     assert len(result["shown"]) == 1       # one related slot remains
-    # tail = 4; cross takes at most 2; hidden = tail - cross.
-    assert result["hidden_count"] == 2
+    # The constraint that missed a pinned slot is now also in the tail.
+    assert result["hidden_count"] == 3
 
 
 def test_vector_channel_puts_deadline_on_top():

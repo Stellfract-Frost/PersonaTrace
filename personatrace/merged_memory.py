@@ -14,17 +14,20 @@ a deadline.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from difflib import SequenceMatcher
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .episodes import DEFAULT_EPISODE_TTL_DAYS, EpisodeStore, has_retrospective
+from .episodes import (
+    DEFAULT_EPISODE_TTL_DAYS, Episode, EpisodeStore, clip_episode_text, has_personal_query, has_retrospective,
+)
 from .facet import has_time_intent, humanize_due, render_time_line, time_bucket
 from .intentions import IntentStore
 from .routines import RoutineStore
@@ -41,6 +44,10 @@ WRITE_SOURCES = frozenset({"direct", "bridge", "console"})
 DEFAULT_TTL_S = 86400
 DEFAULT_LEAD_S = 2 * 86400
 _VEC_CACHE_LIMIT = 2048
+_ROUTINE_POLICY = (
+    "优先遵循用户本轮明确的要求与活动纠正。节律仅供参考，不要断言用户正在做该活动。"
+    "仅在情境仍适用时参考该情境下的偏好。"
+)
 
 
 def _zone(tz: str):
@@ -63,80 +70,18 @@ def _aware(now: Optional[datetime], tz: str) -> datetime:
     return now.astimezone(_zone(tz))
 
 
-# Conservative write-time dedup. Exact labels are already idempotent in
-# MemoryV2; this catches only near-identical paraphrases. It is lexical on
-# purpose: it must work without an embedding model and it must not collapse
-# two different commitments that happen to share a verb.
-_DEDUP_THRESHOLD = 0.96
-# Short Chinese labels are only a few edits apart: "计划明年三月去日本东京旅行"
-# and "…四月…" have SequenceMatcher 0.923. Require near-identity while labels
-# are short; numeric/month signatures below are an additional hard stop.
-_DEDUP_SHORT_THRESHOLD = 0.96
-_DEDUP_SHORT_CHARS = 24
-_DEDUP_SYNONYMS = (
-    ("偏好", "喜欢"),
-    ("比较", ""),
-    ("很", ""),
-    ("正在", "在"),
-    ("在赶", "在做"),
-)
+def _check_operation_id(value: str) -> None:
+    if not isinstance(value, str) or len(value) > 128:
+        raise ValueError("operation_id must be a string of at most 128 characters")
 
 
 def _normalize_label(label: str) -> str:
-    text = (label or "").strip().lower()
-    text = re.sub(r"\s+", "", text)
-    text = re.sub(r"^[我的]+", "", text)
-    for old, new in _DEDUP_SYNONYMS:
-        text = text.replace(old, new)
-    return text
-
-
-def _label_similarity(a: str, b: str) -> float:
-    left, right = _normalize_label(a), _normalize_label(b)
-    if not left or not right:
-        return 0.0
-    if left == right:
-        return 1.0
-    return SequenceMatcher(None, left, right).ratio()
-
-
-def _dedup_threshold(a: str, b: str) -> float:
-    """Use a stricter threshold when one character is a large fraction of the label."""
-    length = min(len(_normalize_label(a)), len(_normalize_label(b)))
-    return _DEDUP_SHORT_THRESHOLD if length <= _DEDUP_SHORT_CHARS else _DEDUP_THRESHOLD
-
-
-_NUMERIC_RE = re.compile(
-    r"\d+|"
-    r"[零〇一二三四五六七八九十百千万亿两]+"
-    r"(?=月|日|号|点|年|天|周|个|元|块|万|千|百|岁|人|次|小时|分钟|时)"
-)
-
-
-def _numeric_signature(text: str) -> tuple:
-    """Numbers, months and quantities are identity-bearing, not paraphrase."""
-    return tuple(_NUMERIC_RE.findall(_normalize_label(text)))
-
-
-def _numbers_differ(a: str, b: str) -> bool:
-    return _numeric_signature(a) != _numeric_signature(b)
-
-
-_STOPWORD_CHARS = set("的了是在和与及就都也又很我的你他她它这那个些")
-
-
-def _has_content_substitution(a: str, b: str) -> bool:
-    """Reject one-character content swaps such as a proper noun or city name."""
-    left, right = _normalize_label(a), _normalize_label(b)
-    if not left or not right:
-        return False
-    matcher = SequenceMatcher(None, left, right)
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag != "replace" or (i2 - i1) != 1 or (j2 - j1) != 1:
-            continue
-        if left[i1] not in _STOPWORD_CHARS and right[j1] not in _STOPWORD_CHARS:
-            return True
-    return False
+    """Recognize a small set of equivalent wordings for model-free dedup."""
+    text = re.sub(r"\s+", " ", label.strip().lower()).rstrip("。.!！").rstrip()
+    text = re.sub(r"(?<=[\u3400-\u9fff]) (?=[\u3400-\u9fff])", "", text)
+    text = re.sub(r"^我的(?=名字)", "", text)
+    text = re.sub(r"^我?(?:偏好|喜欢)", "喜欢", text)
+    return re.sub(r"^(?:my preference is|i prefer|i like)\s+", "i prefer ", text)
 
 
 def _time_compatible(
@@ -154,7 +99,7 @@ def _time_compatible(
         return True
     if a_due is None or b_due is None:
         return False
-    return abs(float(a_due) - float(b_due)) <= 86400.0
+    return float(a_due) == float(b_due)
 
 
 def _clamp(value: Any, default: float = 0.5) -> float:
@@ -205,6 +150,7 @@ class ContextPack:
     episodes: List[Dict[str, Any]] = field(default_factory=list)
     routine_probes: List[Dict[str, Any]] = field(default_factory=list)
     hidden_count: int = 0
+    routine_context: List[Dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -218,6 +164,8 @@ class ContextPack:
             "agenda_lines": self.agenda_lines,
             "episodes": self.episodes,
             "routine_probes": self.routine_probes,
+            "routine_context": self.routine_context,
+            "routine_policy": _ROUTINE_POLICY if self.routine_context else "",
             "hidden_count": self.hidden_count,
         }
 
@@ -240,7 +188,7 @@ class MergedMemory:
         episodes: Optional[EpisodeStore] = None,
         routines: Optional[RoutineStore] = None,
         vector_index: Any = None,
-        user_id: str = "default",
+        user_id: Optional[str] = None,
         redis_url: Optional[str] = None,
         sqlite_path: Optional[str] = None,
         intents_path: Optional[str] = None,
@@ -251,13 +199,16 @@ class MergedMemory:
         default_ttl_s: int = DEFAULT_TTL_S,
         write_sources: Iterable[str] = WRITE_SOURCES,
     ) -> None:
-        self.user_id = user_id
+        kernel_user = getattr(memory, "user_id", None)
+        self.user_id = (user_id if user_id is not None else (kernel_user or "default")).strip()
+        if not self.user_id or (kernel_user is not None and self.user_id != kernel_user):
+            raise ValueError("user_id must be non-empty and match the supplied memory's user_id")
         self.tz = tz or DEFAULT_TZ
         self.llm = llm
         self.embed_fn = embed_fn
         self.default_ttl_s = max(1, int(default_ttl_s))
         self.write_sources = frozenset(write_sources)
-        self.memory = memory or self._build_memory(user_id, redis_url, sqlite_path)
+        self.memory = memory or self._build_memory(self.user_id, redis_url, sqlite_path)
         # Keep every subsystem in the same durable file by default. The old
         # code used sqlite_path only when the caller supplied it explicitly;
         # MemoryV2's own default (~/.personatrace/memory.db) left intentions,
@@ -276,6 +227,14 @@ class MergedMemory:
             resolved_episodes_path, default_tz=self.tz, vector_index=vector_index,
         )
         self.routines = routines or RoutineStore(resolved_routines_path, default_tz=self.tz)
+        # 回表第二跳：belief.evidence 里存的是 episode id（原文只存一份），
+        # 内核不该知道 episodes 的存在，所以由合并层把解析器注入进去。
+        # 不注入的 MemoryV2（HTTP 层、doctor、测试）行为完全不变。
+        if getattr(self.memory, "evidence_resolver", None) is None:
+            try:
+                self.memory.evidence_resolver = self._resolve_evidence
+            except Exception:  # 只读属性之类的外来实现，降级为"没有第二跳"
+                logger.debug("could not wire evidence resolver", exc_info=True)
         # Optional cross-encoder for retrospective search. None keeps the
         # lexical + vector order untouched, so nothing changes by default.
         self.reranker = reranker
@@ -301,6 +260,30 @@ class MergedMemory:
                     logger.debug("component close failed", exc_info=True)
 
     # ---------------------------------------------------------------- write
+    def _resolve_evidence(self, user_id: str, evidence_id: str) -> str:
+        """Turn a belief's evidence id back into the verbatim turn.
+
+        The merged write path links ``evidence_id=episode_id`` instead of
+        copying the turn into L0, so without this hop ``expand`` could never
+        return the user's own words on the primary write path — the raw text
+        exists, but only in the episode table.
+
+        Returns "" when the episode is gone; that surfaces as
+        ``evidence_missing`` rather than as an empty list with no explanation.
+        """
+        episode = self.episodes.get(evidence_id)
+        if episode is None:
+            return ""
+        if episode.user_id != user_id:
+            # 跨用户命中是命名空间错误，不是"没有证据"：必须留痕。
+            logger.warning(
+                "evidence %s belongs to %s, not %s", evidence_id,
+                episode.user_id, user_id,
+            )
+            return ""
+        return episode.user_msg or ""
+
+
     def remember(
         self,
         user_msg: str,
@@ -310,7 +293,15 @@ class MergedMemory:
         now: Optional[datetime] = None,
         force: bool = False,
         session_id: str = "",
+        timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
+        """Extract and store one turn.
+
+        ``timeout`` bounds each extraction attempt. The default keeps the
+        client's own 120s; a host with a tighter budget (a synchronous chat
+        handler, say) passes its remaining deadline so a slow provider fails
+        on the host's terms instead of stalling the conversation.
+        """
         text = (user_msg or "").strip()
         if not text:
             return {"status": "skipped", "reason": "empty_user_message"}
@@ -332,22 +323,33 @@ class MergedMemory:
             if not self.memory.allow("merged_extract", 120 if cold else 600):
                 return {"status": "skipped", "reason": "throttled", "episode_id": episode_id}
 
-        extraction = self._extract(text, reply, now_dt)
+        extraction = self._extract(text, reply, now_dt, timeout=timeout)
         if extraction is None:
-            return {"status": "no_result", "episode_id": episode_id}
+            # 区分"没配 LLM"和"抽取失败"：以前两者都只是 no_result，
+            # 宿主无法判断该去配 key 还是该重试，用户则只会觉得"它没记住"。
+            reason = "llm_not_configured" if self.llm is None else "extraction_failed"
+            return {"status": "no_result", "reason": reason, "episode_id": episode_id}
 
         beliefs = self._write_beliefs(extraction.beliefs, text, now_dt, episode_id=episode_id)
-        intents, dropped_intents = self._write_intentions(extraction.intentions, text, now_dt)
+        intents, dropped_intents = self._write_intentions(
+            extraction.intentions, text, now_dt,
+            delivery_id=f"episode:{episode_id}" if episode_id else "",
+            linked_intention_ids=episode.intention_ids if episode else (),
+        )
         if episode_id and (beliefs or intents):
             self.episodes.link(
                 episode_id,
                 belief_ids=[item.id for item in beliefs],
                 intention_ids=[item.id for item in intents],
+                user_id=self.user_id,
             )
         return {
             "status": "success" if (beliefs or intents) else "no_change",
             "beliefs": len(beliefs),
             "intentions": len(intents),
+            # 和 dropped_intentions 对齐：抽取成功但写盘失败的条目必须能被
+            # 宿主看见，否则"这轮它什么都没记住"和"记住了一半"长得一样。
+            "dropped_beliefs": max(0, len(extraction.beliefs) - len(beliefs)),
             "dropped_intentions": dropped_intents,
             "episode_id": episode_id,
             "belief_ids": [item.id for item in beliefs],
@@ -362,6 +364,7 @@ class MergedMemory:
         source: str = "direct",
         session_id: str = "",
         now: Optional[datetime] = None,
+        operation_id: str = "",
     ) -> Dict[str, Any]:
         """Store a raw turn only; extraction/decisions stay on the host side."""
         text = (user_msg or "").strip()
@@ -369,10 +372,12 @@ class MergedMemory:
             return {"status": "skipped", "reason": "empty_user_message"}
         if source not in self.write_sources:
             return {"status": "skipped", "reason": "source_not_allowed", "source": source}
+        _check_operation_id(operation_id)
         episode = self.episodes.add(
             self.user_id, text, reply,
             session_id=session_id, source=source,
             ts=_aware(now, self.tz).timestamp(),
+            operation_id=operation_id,
         )
         return {"status": "success" if episode else "skipped",
                 "episode_id": episode.id if episode else ""}
@@ -385,6 +390,7 @@ class MergedMemory:
         source: str = "direct",
         now: Optional[datetime] = None,
         episode_id: str = "",
+        operation_id: str = "",
     ) -> Dict[str, Any]:
         """Write already-structured items (MCP / host-side extraction).
 
@@ -394,10 +400,24 @@ class MergedMemory:
         """
         if source not in self.write_sources:
             return {"status": "skipped", "reason": "source_not_allowed", "source": source}
+        _check_operation_id(operation_id)
+        episode = self._owned_episode(episode_id) if episode_id else None
         now_dt = _aware(now, self.tz)
-
+        if episode is not None and now is None:
+            now_dt = datetime.fromtimestamp(episode.ts, _zone(self.tz))
         belief_items = list(beliefs or [])
         intent_items = list(intentions or [])
+        if operation_id:
+            payload = json.dumps(
+                [source, episode_id, _aware(now, self.tz).timestamp() if now is not None else None,
+                 belief_items, intent_items],
+                sort_keys=True, ensure_ascii=False,
+                default=lambda item: item.model_dump(mode="json") if isinstance(item, BaseModel) else str(item),
+            )
+            fingerprint = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+            effective_at = self.episodes.claim_write(self.user_id, operation_id, fingerprint, now_dt.timestamp())
+            now_dt = datetime.fromtimestamp(effective_at, _zone(self.tz))
+        delivery_id = f"episode:{episode_id}" if episode_id else (f"operation:{operation_id}" if operation_id else "")
         valid_beliefs: List[BeliefIn] = []
         invalid_beliefs = 0
         for raw in belief_items:
@@ -415,15 +435,25 @@ class MergedMemory:
             except Exception:
                 invalid_intents += 1
 
-        written_beliefs = self._write_beliefs(valid_beliefs, "", now_dt, episode_id=episode_id)
-        written_intents, dropped_intents = self._write_intentions(valid_intents, "", now_dt)
+        written_beliefs = self._write_beliefs(
+            valid_beliefs, "", now_dt, episode_id=episode_id, delivery_id=delivery_id,
+        )
+        written_intents, dropped_intents = self._write_intentions(
+            valid_intents, "", now_dt, delivery_id=delivery_id,
+            linked_intention_ids=episode.intention_ids if episode is not None else (),
+        )
         belief_ids = [item.id for item in written_beliefs]
         intent_ids = [item.id for item in written_intents]
+        # ``_write_beliefs`` 只返回成功的那些；以前这里写死 0，于是"通过校验
+        # 但写盘抛异常"的条目对宿主完全不可见——看 dropped_beliefs 永远是 0。
+        # 逐条失败日志仍在 _write_beliefs 里，这里补上可被程序判断的计数。
+        dropped_beliefs = max(0, len(valid_beliefs) - len(written_beliefs))
         if episode_id and (written_beliefs or written_intents):
             self.episodes.link(
                 episode_id,
                 belief_ids=belief_ids,
                 intention_ids=intent_ids,
+                user_id=self.user_id,
             )
         return {
             "episode_id": episode_id,
@@ -432,12 +462,10 @@ class MergedMemory:
             "requested_intentions": len(intent_items),
             "beliefs": len(written_beliefs),
             "intentions": len(written_intents),
-            # A paraphrase can reinforce the same record twice; make the
-            # difference between "observations applied" and "rows written"
-            # explicit instead of silently implying N distinct rows.
+            # Multiple inputs (including delivery replays) can resolve to the same ID.
             "distinct_beliefs": len(set(belief_ids)),
             "distinct_intentions": len(set(intent_ids)),
-            "dropped_beliefs": 0,
+            "dropped_beliefs": dropped_beliefs,
             "dropped_intentions": dropped_intents,
             "invalid_beliefs": invalid_beliefs,
             "invalid_intentions": invalid_intents,
@@ -450,11 +478,20 @@ class MergedMemory:
         now_dt = _aware(now, self.tz)
         return self.intents.select_agenda(self.user_id, now=now_dt, max_lines=max_lines)
 
+    def _owned_episode(self, episode_id: str, *, known_at: Optional[datetime] = None) -> Episode:
+        episode = self.episodes.get(episode_id)
+        if episode is None or episode.user_id != self.user_id:
+            raise ValueError("episode_id must belong to this user")
+        if known_at is not None and round(episode.ts, 6) > _aware(known_at, self.tz).timestamp():
+            raise ValueError("A routine cannot be recorded before its source turn")
+        return episode
+
     def label_routine(
         self,
         action: str,
         *,
         time: str = "09:00",
+        phase: str = "start",
         weekdays: Iterable[int] = (),
         interval: int = 1,
         anchor_date: Any = None,
@@ -467,17 +504,23 @@ class MergedMemory:
         allow_probe: bool = True,
         sensitivity: str = "",
         note: str = "",
+        episode_id: str = "",
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
         """Explicit user label for a weekly routine; no keyword action list."""
+        now_dt = _aware(now, self.tz)
+        if episode_id:
+            self._owned_episode(episode_id, known_at=now_dt)
         routine = self.routines.label(
             self.user_id, action,
-            time=time, weekdays=weekdays, interval=interval,
-            anchor_date=anchor_date or _aware(now, self.tz).date(),
+            time=time, phase=phase, weekdays=weekdays, interval=interval,
+            anchor_date=anchor_date or now_dt.date(),
             timezone=self.tz, valid_from=valid_from, valid_until=valid_until,
             exdates=exdates, rdates=rdates, status=status,
             confidence=confidence, allow_probe=allow_probe,
             sensitivity=sensitivity, note=note,
+            episode_id=episode_id,
+            now=now_dt,
         )
         return routine.to_dict() if routine else {"status": "skipped"}
 
@@ -487,17 +530,26 @@ class MergedMemory:
         *,
         occurrence_date: Any = None,
         time: Optional[str] = None,
+        phase: str = "start",
+        window_basis: str = "event_time",
         weekdays: Optional[Iterable[int]] = None,
         interval: int = 1,
         episode_id: str = "",
         now: Optional[datetime] = None,
     ) -> Dict[str, Any]:
+        episode = None
+        if episode_id:
+            episode = self._owned_episode(episode_id, known_at=now)
+            if now is None:
+                now = datetime.fromtimestamp(episode.ts, _zone(self.tz))
         now_dt = _aware(now, self.tz)
         routine = self.routines.observe(
-            self.user_id, action, occurred_at=now_dt,
-            occurrence_date=occurrence_date, time=time, weekdays=weekdays,
+            self.user_id, action, occurred_at=now_dt, source_ts=episode.ts if episode else None,
+            occurrence_date=occurrence_date, time=time, phase=phase, window_basis=window_basis, weekdays=weekdays,
             interval=interval, timezone=self.tz, episode_id=episode_id,
         )
+        if routine is None and occurrence_date is not None and time is None:
+            return {"status": "skipped", "reason": "occurrence_time_unknown", "episode_id": episode_id}
         return routine.to_dict() if routine else {"status": "skipped"}
 
     def routine_probes(self, *, now: Optional[datetime] = None, limit: int = 3) -> List[Dict[str, Any]]:
@@ -510,9 +562,12 @@ class MergedMemory:
         *,
         now: Optional[datetime] = None,
         note: str = "",
+        replacement_date: str = "",
+        revises: str = "",
     ) -> Dict[str, Any]:
         routine = self.routines.feedback(
             probe_id, result, now=_aware(now, self.tz), note=note,
+            user_id=self.user_id, replacement_date=replacement_date, revises=revises,
         )
         return routine.to_dict() if routine else {"status": "skipped"}
 
@@ -524,10 +579,12 @@ class MergedMemory:
         before: Any = None,
         limit: int = 3,
         reranker: Any = None,
+        topic_only: bool = False,
     ) -> List[Dict[str, Any]]:
         return self.episodes.search(
             self.user_id, query, after=after, before=before, limit=limit,
             reranker=reranker if reranker is not None else self.reranker,
+            topic_only=topic_only,
         )
 
     def prune_episodes(
@@ -542,13 +599,19 @@ class MergedMemory:
             now=_aware(now, self.tz).timestamp(),
         )
 
-    def _extract(self, user_msg: str, reply: str, now: datetime) -> Optional[MemoryExtraction]:
+    def reindex_episodes(self, *, limit: Optional[int] = 2000) -> Dict[str, int]:
+        """Repair the vector index after a failed upsert (see EpisodeStore.reindex)."""
+        return self.episodes.reindex(limit=limit, user_id=self.user_id)
+
+    def _extract(self, user_msg: str, reply: str, now: datetime,
+                 timeout: Optional[float] = None) -> Optional[MemoryExtraction]:
         if self.llm is None:
             return None
         prompt = self._build_prompt(user_msg, reply, now)
         try:
             return call_structured(
-                self.llm, prompt, MemoryExtraction, retries=2, max_tokens=1600
+                self.llm, prompt, MemoryExtraction, retries=2, max_tokens=1600,
+                timeout=timeout,
             )
         except Exception:
             logger.warning("memory extraction failed; turn skipped", exc_info=True)
@@ -596,7 +659,11 @@ Return JSON only:
 
     def _existing_belief_index(self, now: datetime) -> Dict[tuple, List[Dict[str, Any]]]:
         index: Dict[tuple, List[Dict[str, Any]]] = {}
-        for row in self.memory.state(as_of=now.timestamp(), expand=0):
+        for row in self.memory.state(
+            as_of=now.timestamp(), include_archived=True, include_invalidated=True, expand=0,
+        ):
+            if row.get("invalid_at_ts") is not None and not row.get("superseded_by"):
+                continue
             key = (row.get("track", "work"), row.get("category", ""))
             index.setdefault(key, []).append(row)
         return index
@@ -610,20 +677,22 @@ Return JSON only:
         time_kind: str,
     ) -> Optional[Dict[str, Any]]:
         """Return an existing belief that is the same proposition, if any."""
+        normalized = _normalize_label(item.label)
+        superseded = None
         for row in index.get((track, item.category), []):
+            if row.get("routine_id", "") != item.routine_id:
+                continue
             if not _time_compatible(
                 due_ts, time_kind,
                 row.get("due_at_ts"), row.get("time_kind", "none"),
             ):
                 continue
-            candidate = row.get("label", "")
-            if _numbers_differ(item.label, candidate):
-                continue
-            if _has_content_substitution(item.label, candidate):
-                continue
-            if _label_similarity(item.label, candidate) >= _dedup_threshold(item.label, candidate):
-                return row
-        return None
+            if normalized == _normalize_label(row.get("label", "")):
+                if not row.get("superseded_by"):
+                    return row
+                if superseded is None:
+                    superseded = row
+        return superseded
 
     def _write_beliefs(
         self,
@@ -632,9 +701,14 @@ Return JSON only:
         now: datetime,
         *,
         episode_id: str = "",
+        delivery_id: str = "",
     ) -> List[Any]:
+        from .memory_v2 import SupersededBelief
+
+        delivery_id = delivery_id or (f"episode:{episode_id}" if episode_id else "")
         written = []
-        index = self._existing_belief_index(now)
+        # Only an untargeted belief needs a search for equivalent labels.
+        index = self._existing_belief_index(now) if any(not item.supersedes for item in beliefs) else {}
         for draft in beliefs:
             item = coerce_in(draft)
             if item is None:
@@ -644,9 +718,20 @@ Return JSON only:
             time_kind = typed.kind if typed else "none"
             time_raw = typed.raw if typed else (item.due or "")
             track = item.track or track_for(item.category)
-            match = self._find_dedup(index, item, track, due_ts, time_kind)
+            match = None if item.supersedes else self._find_dedup(index, item, track, due_ts, time_kind)
             label = match["label"] if match else item.label
             try:
+                if item.routine_id:
+                    routine = self.routines.get(item.routine_id)
+                    if routine is None or routine.user_id != self.user_id:
+                        raise ValueError("routine_id must reference a routine owned by this user")
+                attributes = {}
+                if item.routine_id:
+                    attributes["routine_id"] = item.routine_id
+                if item.supersedes:
+                    attributes["supersedes"] = item.supersedes
+                if delivery_id:
+                    attributes["observation_id"] = delivery_id
                 belief = self.memory.observe(
                     item.category, label,
                     track=track,
@@ -658,21 +743,36 @@ Return JSON only:
                     time_kind=time_kind,
                     time_raw=time_raw,
                     ts=now.timestamp(),
+                    **attributes,
                 )
                 written.append(belief)
                 if match is None:
-                    index.setdefault((track, item.category), []).append({
+                    bucket = index.setdefault((track, item.category), [])
+                    if item.supersedes and not belief.superseded_by:
+                        for row in bucket:
+                            if row["id"] == item.supersedes:
+                                row["superseded_by"] = belief.id
+                    bucket[:] = [row for row in bucket if row.get("id") != belief.id]
+                    bucket.append({
+                        "id": belief.id,
                         "label": belief.label,
                         "track": belief.track,
                         "category": belief.category,
                         "due_at_ts": belief.due_at_ts,
                         "time_kind": belief.time_kind,
+                        "routine_id": item.routine_id,
+                        "superseded_by": belief.superseded_by,
                     })
+            except SupersededBelief:
+                logger.info("ignored a replaced belief: %s", item.label)
             except Exception:
                 logger.warning("belief write failed: %s", item.label, exc_info=True)
         return written
 
-    def _write_intentions(self, intentions: List[IntentIn], user_msg: str, now: datetime):
+    def _write_intentions(
+        self, intentions: List[IntentIn], user_msg: str, now: datetime, *,
+        delivery_id: str = "", linked_intention_ids: Iterable[str] = (),
+    ):
         """Return (written, dropped).
 
         A surface due we cannot parse used to disappear without a trace, so a
@@ -686,6 +786,19 @@ Return JSON only:
             if len(title) < 2:
                 dropped += 1
                 continue
+            receipt = ""
+            if delivery_id:
+                digest = hashlib.sha256(draft.model_dump_json().encode("utf-8")).hexdigest()
+                receipt = f"{delivery_id}:{digest}"
+                try:
+                    applied = self.intents.get_delivery(self.user_id, receipt)
+                except Exception:
+                    dropped += 1
+                    logger.warning("intention delivery lookup failed: %s", title, exc_info=True)
+                    continue
+                if applied is not None:
+                    written.append(applied)
+                    continue
             due = parse_due(draft.due, now, self.tz) if draft.due else None
             if due is not None and due.kind == "past":
                 dropped += 1
@@ -735,6 +848,8 @@ Return JSON only:
                     source_turn=now.isoformat(),
                     source_text=user_msg[:500],
                     now=now,
+                    delivery_id=receipt,
+                    linked_intention_ids=linked_intention_ids,
                 ))
             except Exception:
                 dropped += 1
@@ -751,6 +866,7 @@ Return JSON only:
         max_agenda_lines: int = 6,
         mark_agenda: bool = False,
         include_probes: bool = True,
+        skip_occurrences: Iterable[str] = (),
     ) -> ContextPack:
         now_dt = _aware(now, self.tz)
         now_ts = now_dt.timestamp()
@@ -758,11 +874,19 @@ Return JSON only:
         # the rows that survive pinned/shown/cross selection. Expanding every
         # belief here turned a 1k-belief context into 1k L0 reads.
         rows = self.memory.state(as_of=now_ts, expand=0)
+        skip_occurrences = tuple(skip_occurrences)
+        routine_context = self.routines.context(self.user_id, now=now_dt, skip_occurrences=skip_occurrences)
+        enrich = getattr(self.memory, "enrich", None)
+        for routine in routine_context:
+            scoped = [row for row in rows if row.get("routine_id") == routine["routine_id"]]
+            selection = rank(scoped, query, k=min(2, max(0, k)), cross_limit=0)
+            preferences = selection["pinned"] + selection["shown"]
+            routine["preferences"] = enrich(preferences, expand=1) if callable(enrich) else preferences
+        rows = [row for row in rows if not row.get("routine_id")]
         query_vec, vectors = self._embed_for(query, rows)
         ranked = rank(
             rows, query, query_vec=query_vec, vectors=vectors, k=k,
         )
-        enrich = getattr(self.memory, "enrich", None)
         if callable(enrich):
             ranked["pinned"] = enrich(ranked["pinned"], expand=1)
             ranked["shown"] = enrich(ranked["shown"], expand=1)
@@ -786,16 +910,20 @@ Return JSON only:
                 due_review.append(row)
         due_review = due_review[:3]
 
-        episodes: List[Dict[str, Any]] = []
-        if has_retrospective(query):
-            try:
-                episodes = self.episodes.search(self.user_id, query, limit=2)
-            except Exception:
-                logger.debug("episode search failed", exc_info=True)
+        episodes = self._context_episodes(query, now_ts, {routine["routine_id"] for routine in routine_context})
         probes: List[Dict[str, Any]] = []
         if include_probes:
             try:
-                probes = self.routines.probe(self.user_id, now=now_dt, limit=2)
+                probes = self.routines.probe(
+                    self.user_id, now=now_dt, limit=2, skip_occurrences=skip_occurrences,
+                )
+                if len(probes) == 2:
+                    first, second = probes
+                    tied = (first["probe_weight"] == second["probe_weight"]
+                            and first["distance_minutes"] == second["distance_minutes"])
+                    # The chat host needs one attributable question. Equally
+                    # supported alternatives remain visible in routine_probes().
+                    probes = [] if tied else [first]
             except Exception:
                 logger.debug("routine probe failed", exc_info=True)
 
@@ -805,7 +933,64 @@ Return JSON only:
             cross=ranked["cross"], due_review=due_review,
             agenda_lines=agenda_lines, episodes=episodes,
             routine_probes=probes, hidden_count=ranked["hidden_count"],
+            routine_context=routine_context,
         )
+
+    def _context_episodes(self, query: str, now_ts: float, active_routines: set[str]) -> List[Dict[str, Any]]:
+        retrospective = has_retrospective(query)
+        if not retrospective and not has_personal_query(query):
+            return []
+        try:
+            candidates = self.episodes_search(query, before=now_ts, limit=16, topic_only=not retrospective)
+            linked_ids = {bid for episode in candidates for bid in episode["belief_ids"]}
+            snapshots = {}
+            if linked_ids:
+                snapshots = {
+                    row["id"]: row for row in self.memory.state(
+                        as_of=now_ts, include_archived=True, include_invalidated=True, belief_ids=linked_ids,
+                    )
+                }
+            visited = set(linked_ids)
+            pending = {row["superseded_by"] for row in snapshots.values() if row.get("superseded_by")} - visited
+            while pending:
+                visited.update(pending)
+                batch = self.memory.state(
+                    as_of=now_ts, include_archived=True, include_invalidated=True, belief_ids=pending,
+                )
+                snapshots.update((row["id"], row) for row in batch)
+                pending = {row["superseded_by"] for row in batch if row.get("superseded_by")} - visited
+            selected = []
+            repeats = []
+            sessions = set()
+            for episode in candidates:
+                linked = [snapshots[bid] for bid in episode["belief_ids"] if bid in snapshots]
+                if any(row.get("routine_id") and row["routine_id"] not in active_routines for row in linked):
+                    continue
+                updates = []
+                for row in linked:
+                    if row["invalid_at_ts"] is None or row["invalid_at_ts"] > now_ts:
+                        continue
+                    update = {"belief_id": row["id"], "label": row["label"], "invalid_at_ts": row["invalid_at_ts"]}
+                    replacement_id = row.get("superseded_by")
+                    seen = {row["id"]}
+                    while replacement_id in snapshots and replacement_id not in seen:
+                        seen.add(replacement_id)
+                        replacement = snapshots[replacement_id]
+                        if replacement["invalid_at_ts"] is None or replacement["invalid_at_ts"] > now_ts:
+                            update["replacement"] = {key: replacement[key] for key in ("id", "label", "evidence")}
+                            break
+                        replacement_id = replacement.get("superseded_by")
+                    updates.append(update)
+                if updates:
+                    episode["belief_updates"] = updates
+                session = episode["session_id"] or episode["id"]
+                bucket = repeats if session in sessions else selected
+                bucket.append(episode)
+                sessions.add(session)
+            return (selected + repeats)[:4]
+        except Exception:
+            logger.debug("episode search failed", exc_info=True)
+            return []
 
     def inject(
         self,
@@ -815,8 +1000,22 @@ Return JSON only:
         k: int = 4,
         max_chars: int = 640,
         tool_hint: str = "memory_recall / memory_state",
+        skip_occurrences: Iterable[str] = (),
+        mark_agenda: bool = True,
+        include_probes: bool = True,
     ) -> str:
-        pack = self.build_context(query, now=now, k=k, mark_agenda=True)
+        max_chars = max(0, int(max_chars))
+        if not max_chars:
+            return ""
+        pack = self.build_context(query, now=now, k=k, mark_agenda=mark_agenda, skip_occurrences=skip_occurrences,
+                                  include_probes=include_probes)
+        hint = ""
+        if pack.hidden_count:
+            hint = (
+                f"（另有 {pack.hidden_count} 条没展开。问到日期、期限、承诺、进度这类事，"
+                f"先调 {tool_hint} 看全再答。）"
+            )
+        body_budget = max_chars - len(hint) - 1 if hint and max_chars > len(hint) else max_chars
         lines: List[str] = []
 
         if pack.pinned:
@@ -829,17 +1028,32 @@ Return JSON only:
                 line = _dated_line(row, pack.now, self.tz)
                 if line:
                     lines.append(line)
-        if pack.episodes:
-            lines.append("【上次聊到】")
-            for episode in pack.episodes:
-                line = _episode_line(episode)
-                if line:
-                    lines.append(line)
         # Short-term tasks go before the long related tail: truncation must not
         # cut the one section whose absence is a commitment failure.
         if pack.agenda_lines:
             lines.append("【短期任务】")
             lines.extend(pack.agenda_lines)
+        if pack.routine_context:
+            routine_lines = ["【当前情境参考】", _ROUTINE_POLICY]
+            for routine in pack.routine_context:
+                state = "可能刚结束" if routine["phase"] == "end" else "此时可能在"
+                routine_lines.append(f"- {state}{routine['action']}（{routine['window_at'][11:16]}附近）")
+                routine_lines.extend(f"  - {row['label']}" for row in routine["preferences"])
+            if len("\n".join(lines + routine_lines)) <= body_budget:
+                lines.extend(routine_lines)
+        if pack.episodes:
+            heading = "【历史对话证据】"
+            room = body_budget - len("\n".join(lines + [heading])) - 1
+            if pack.related or pack.cross:
+                room -= min(160, body_budget // 4)
+            if room >= 80:
+                lines.append(heading)
+                count = min(len(pack.episodes), 4, max(1, room // 110))
+                for index, episode in enumerate(pack.episodes[:count]):
+                    line = _episode_line(episode, query, min(360, (room - 1) // (count - index)))
+                    if line:
+                        lines.append(line)
+                        room -= len(line) + 1
         if pack.related:
             lines.append("【相关】")
             for index, row in enumerate(pack.related):
@@ -857,40 +1071,37 @@ Return JSON only:
             for row in pack.due_review:
                 lines.append(_due_review_line(row, pack.now, self.tz))
 
+        if pack.routine_probes and include_probes:
+            question = pack.routine_probes[0]["suggested_questions"][0]
+            suggestion = f"【可选追问】先回应本轮话题，合适时顺口问一句：{question}"
+            if len("\n".join([*lines, suggestion])) <= body_budget:
+                lines.append(suggestion)
         body = "\n".join(lines).strip()
-        hint = ""
-        if pack.hidden_count:
-            hint = (
-                f"（另有 {pack.hidden_count} 条没展开。问到日期、期限、承诺、进度这类事，"
-                f"先调 {tool_hint} 看全再答。）"
-            )
-        if not body and not hint:
-            return ""
-        if hint:
-            limit = max(0, int(max_chars) - len(hint) - 1)
-            body = body[:limit].rstrip()
-            return f"{body}\n{hint}".strip()
-        return body[:max(0, int(max_chars))]
+        if hint and len(hint) <= max_chars:
+            limit = max(0, max_chars - len(hint) - 1)
+            return f"{body[:limit].rstrip()}\n{hint}".strip()
+        return body[:max_chars]
 
     # ---------------------------------------------------------------- helpers
     def _embed_for(self, query: str, rows: List[Dict[str, Any]]):
         if self.embed_fn is None:
             return None, None
         try:
-            texts = [query] + [str(row.get("label", "")) for row in rows]
-            missing = [text for text in texts if text not in self._vec_cache]
+            texts = dict.fromkeys([query] + [str(row.get("label", "")) for row in rows])
+            current = {text: self._vec_cache[text] for text in texts if text in self._vec_cache}
+            missing = [text for text in texts if text not in current]
             if missing:
-                vectors = self.embed_fn(missing)
-                for text, vector in zip(missing, vectors):
-                    self._vec_cache[text] = vector
+                loaded = dict(zip(missing, self.embed_fn(missing)))
+                current.update(loaded)
+                self._vec_cache.update(loaded)
                 if len(self._vec_cache) > _VEC_CACHE_LIMIT:
                     for stale in list(self._vec_cache)[: len(self._vec_cache) - _VEC_CACHE_LIMIT]:
                         self._vec_cache.pop(stale, None)
-            query_vec = self._vec_cache.get(query)
+            query_vec = current.get(query)
             vectors = {
-                str(row.get("id")): self._vec_cache[str(row.get("label", ""))]
+                str(row.get("id")): current[str(row.get("label", ""))]
                 for row in rows
-                if str(row.get("label", "")) in self._vec_cache
+                if str(row.get("label", "")) in current
             }
             return query_vec, vectors
         except Exception:
@@ -941,13 +1152,36 @@ def _dated_line(row: Dict[str, Any], now: datetime, tz: str) -> str:
     return render_time_line(row, now=now, tz=tz)
 
 
-def _episode_line(episode: Dict[str, Any]) -> str:
+def _episode_line(episode: Dict[str, Any], query: str, max_chars: int) -> str:
     text = str(episode.get("user_msg") or "").strip().replace("\n", " ")
     if not text:
         return ""
     stamp = str(episode.get("time") or "")[:16].replace("T", " ")
-    prefix = f"{stamp} " if stamp else ""
-    return f"- {prefix}你：{text[:100]}"
+    prefix = f"- {stamp} 你："
+    updates = episode.get("belief_updates", [])
+    suffix = ""
+    if updates:
+        notes = []
+        for update in updates:
+            replacement = update.get("replacement")
+            note = f"「{update['label'][:40]}」已失效"
+            if replacement:
+                note += f"，当前：{replacement['label'][:50]}"
+            notes.append(note)
+        suffix = "（" + "；".join(notes) + "）"
+    # Keep validity next to the original quote even under a tight budget.
+    if len(prefix) + len(suffix) + 20 > max_chars:
+        if updates:
+            suffix = "（含已失效的旧记忆）"
+        if len(prefix) + len(suffix) + 20 > max_chars:
+            return ""
+    reply = str(episode.get("ai_reply") or "").strip().replace("\n", " ")
+    remaining = max_chars - len(prefix) - len(suffix)
+    tail = ""
+    if reply and remaining >= 80:
+        reply_budget = min(len(reply), remaining - len("｜助手：") - min(len(text), remaining * 2 // 3))
+        tail = "｜助手：" + clip_episode_text(reply, query, reply_budget)
+    return prefix + clip_episode_text(text, query, remaining - len(tail)) + tail + suffix
 
 
 def _expansion_line(row: Dict[str, Any]) -> str:

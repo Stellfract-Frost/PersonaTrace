@@ -147,13 +147,14 @@ def rank(
     """
     rows = list(rows)
     pinned = [row for row in rows if row.get("category") in pinned_categories]
-    rest = [row for row in rows if row.get("category") not in pinned_categories]
 
     pinned.sort(key=lambda row: (-_confidence(row), -_retention(row), _id(row)))
     # Pinned is mandatory but bounded: leave at least half the top-k for the
     # actual query. Otherwise a profile with many constraints pins everything.
     pinned_budget = max(1, int(k) // 2) if int(k) > 0 else 0
     pinned = pinned[:pinned_budget]
+    pinned_ids = {_id(row) for row in pinned}
+    rest = [row for row in rows if _id(row) not in pinned_ids]
 
     cosines: Dict[str, float] = {}
     if query_vec is not None and vectors:
@@ -185,13 +186,13 @@ def rank(
     used_categories.update(row.get("category") for row in shown)
     cross: List[Dict[str, Any]] = []
     for row in tail:
+        if k <= 0 or len(cross) >= cross_limit:
+            break
         category = row.get("category")
         if category in used_categories:
             continue
         cross.append(row)
         used_categories.add(category)
-        if len(cross) >= max(0, int(cross_limit)):
-            break
 
     cross_ids = {_id(row) for row in cross}
     hidden = [row for row in tail if _id(row) not in cross_ids]

@@ -284,12 +284,6 @@ def lexical_hits(corpus: Corpus, qid: str, query: str, limit: int = 60) -> List[
     return [(row["id"], float(row.get("score", 0.0))) for row in rows]
 
 
-def merged_hits(corpus: Corpus, qid: str, query: str, limit: int = 60) -> List[Tuple[str, float]]:
-    """The merged facade's own retrospective search, used as-is."""
-    rows = corpus.memories[qid].episodes_search(query, limit=limit)
-    return [(str(row["id"]), float(row.get("score", 0.0))) for row in rows]
-
-
 def vector_hits(corpus: Corpus, qid: str, query: str, limit: int = 60) -> List[Tuple[str, float]]:
     if corpus.index is None:
         return []
@@ -308,18 +302,17 @@ def rrf(rankings: Sequence[Sequence[str]], k: int = 60) -> Dict[str, float]:
 def rank_sessions(
     corpus: Corpus, qid: str, query: str, arm: str,
     reranker=None, depth: int = 60, top_n: int = 20,
+    episode_hits: Optional[List[Dict[str, Any]]] = None,
 ) -> List[str]:
     mapping = corpus.session_meta[qid]
-    if arm == "merged":
-        hits = merged_hits(corpus, qid, query, depth)
-        scores = aggregate(hits, corpus.episode_session)
-        return _ordered(scores)
-    if arm == "merged+rerank":
+    if arm in ("merged", "merged+rerank"):
         # Goes through the facade exactly like a library user would: no private
         # access, just episodes_search with an optional cross-encoder.
         rows = corpus.memories[qid].episodes_search(
-            query, limit=depth, reranker=reranker,
+            query, limit=depth, reranker=reranker if arm == "merged+rerank" else None,
         )
+        if episode_hits is not None:
+            episode_hits.extend(rows)
         scores = aggregate([(row["id"], row["score"]) for row in rows],
                            corpus.episode_session)
         return _ordered(scores)
@@ -536,20 +529,65 @@ def build_client():
     return LLMClient(config), config
 
 
+def session_evidence_text(
+    session: Sequence[Dict[str, Any]],
+    hits: Sequence[Dict[str, Any]],
+    limit: int,
+    assistant_chars: int,
+) -> str:
+    """Preserve ranked exchanges and user turns within a session's budget."""
+    matched = set()
+    for hit in hits:
+        user_msg, reply = hit["user_msg"], hit["ai_reply"]
+        if not reply and user_msg.startswith("Assistant: "):
+            # session_exchanges() encodes a standalone assistant message this way.
+            matched.add(("assistant", user_msg.removeprefix("Assistant: ")))
+        else:
+            matched.update((("user", user_msg), ("assistant", reply)))
+    turns = [(turn["role"], turn["content"].strip()) for turn in session if turn["content"].strip()]
+    prefixes = [f"{role}: " for role, _ in turns]
+    texts = [
+        text[:assistant_chars] if role == "assistant" and assistant_chars else text
+        for role, text in turns
+    ]
+    remaining = limit - sum(map(len, prefixes)) - max(0, len(turns) - 1)
+    if remaining <= 0:
+        # Very small limits still put the matched exchange first.
+        order = sorted(range(len(turns)), key=lambda index: turns[index] not in matched)
+        return "\n".join(prefixes[index] + texts[index] for index in order)[:limit]
+    kept = [0] * len(turns)
+    for priority in (True, False):
+        indices = sorted(
+            (index for index, turn in enumerate(turns)
+             if (turn[0] == "user" or turn in matched) == priority),
+            key=lambda index: len(texts[index]),
+        )
+        for offset, index in enumerate(indices):
+            kept[index] = min(len(texts[index]), remaining // (len(indices) - offset))
+            remaining -= kept[index]
+    return "\n".join(prefix + text[:size] for prefix, text, size in zip(prefixes, texts, kept) if size)
+
+
 def render_sessions(item: Dict[str, Any], order: Sequence[str], k: int,
-                    chars: int = 4000, assistant_chars: int = 0) -> str:
+                    chars: int = 4000, assistant_chars: int = 0,
+                    episode_hits: Optional[Sequence[Dict[str, Any]]] = None) -> str:
     """Session blocks with their dates. The date is the whole point here."""
     by_id = {
-        str(sid): (str(date_text), session_text(session, chars, assistant_chars))
+        str(sid): (str(date_text), session)
         for sid, date_text, session in zip(
             item["haystack_session_ids"], item["haystack_dates"], item["haystack_sessions"],
         )
     }
+    hits_by_session: Dict[str, list] = {}
+    for hit in episode_hits or ():
+        hits_by_session.setdefault(hit["session_id"], []).append(hit)
     blocks = []
     for sid in order[:k]:
         if sid not in by_id:
             continue
-        stamp, text = by_id[sid]
+        stamp, session = by_id[sid]
+        text = (session_text(session, chars, assistant_chars) if episode_hits is None
+                else session_evidence_text(session, hits_by_session.get(sid, ()), chars, assistant_chars))
         blocks.append(f"### Session (date: {stamp})\n{text}")
     return "\n\n".join(blocks)
 
@@ -578,8 +616,12 @@ Answer with the final value only, in one short sentence."""
 
 def llm_answer(client, item: Dict[str, Any], order: Sequence[str], k: int = 5,
                chars: int = 4000, date_hint: bool = False,
-               assistant_chars: int = 0) -> str:
-    context = render_sessions(item, order, k, chars, assistant_chars)
+               assistant_chars: int = 0, context: Optional[str] = None) -> str:
+    if context is None:
+        context = render_sessions(item, order, k, chars, assistant_chars)
+        short = render_sessions(item, order, min(2, k), chars, assistant_chars)
+    else:
+        short = "\n\n### Session (date:".join(context.split("\n\n### Session (date:", 2)[:2])
     prompt = f"""You are answering a question about a user's past conversations.
 Each session below is labelled with the date it happened.
 
@@ -606,7 +648,6 @@ order. Do not explain your reasoning.
         if (text or "").strip():
             return text.strip()
     # Last resort: less context to reason about, and no room to deliberate.
-    short = render_sessions(item, order, min(2, k), chars, assistant_chars)
     forced = prompt.replace(context, short) if context else prompt
     forced += "\n\nAnswer immediately with the result only. No explanation."
     text = _chat(client, [{"role": "user", "content": forced}], max_tokens=8000,
@@ -645,14 +686,14 @@ Reply with exactly one word: yes or no."""
 
 
 
-def _answer_one(client, item, order, args, ctx: str = ""):
+def _answer_one(client, item, order, args, ctx: Optional[str] = None):
     _tls_reset()
-    if ctx:
+    if args.answer_from == "context" and ctx is not None:
         response = answer_from_context(client, item, ctx)
     else:
         response = llm_answer(client, item, order, args.context_k, args.session_chars,
                               date_hint=args.date_hint,
-                              assistant_chars=assistant_budget(item, args.assistant_chars))
+                              assistant_chars=assistant_budget(item, args.assistant_chars), context=ctx)
     ok = llm_judge(client, item, response)
     return item, response, ok, _tls_read()
 
@@ -693,7 +734,7 @@ def _answer_all(client, pending, args, solve, failures, contexts=None) -> None:
     records = []
     with ThreadPoolExecutor(max_workers=max(1, int(args.workers))) as pool:
         futures = [pool.submit(_answer_one, client, item, order, args,
-                               contexts.get(item["question_id"], ""))
+                               contexts.get(item["question_id"]))
                    for item, order in pending]
         for future in as_completed(futures):
             item, response, ok, tokens = future.result()
@@ -740,7 +781,8 @@ def main() -> int:
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--reuse-index", action="store_true",
                         help="skip re-embedding when the Chroma collection is already populated")
-    parser.add_argument("--answerer", default="solver", choices=["solver", "llm"])
+    parser.add_argument("--answerer", default="solver", choices=["solver", "llm", "evidence"],
+                        help="evidence reports turn coverage without calling a model")
     parser.add_argument("--orders", default="",
                         help="load a dumped retrieval order file and only run answer/judge")
     parser.add_argument("--dump", default="",
@@ -766,8 +808,8 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=1,
                         help="parallel answer/judge calls")
     parser.add_argument("--answer-from", default="sessions",
-                        choices=["sessions", "context"],
-                        help="sessions = harness rendering; context = MergedMemory.inject()")
+                        choices=["sessions", "evidence", "context"],
+                        help="sessions = legacy prefix; evidence = budget ranked turns; context = MergedMemory.inject()")
     parser.add_argument("--only", default="", help="comma-separated question ids")
     parser.add_argument("--results", default="", help="write per-question rows to this JSON")
     args = parser.parse_args()
@@ -775,6 +817,10 @@ def main() -> int:
     THINKING = "disabled" if args.no_thinking else None
     UNIFORM_ASSISTANT = bool(args.uniform_assistant)
     GENERIC_PROMPT = bool(args.generic_prompt)
+    arms = [arm.strip() for arm in args.arms.split(",") if arm.strip()]
+    if args.answer_from == "evidence" or args.answerer == "evidence":
+        if args.orders or len(arms) != 1 or arms[0] not in ("merged", "merged+rerank"):
+            parser.error("turn evidence requires a fresh run with a single merged or merged+rerank arm")
 
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -786,7 +832,7 @@ def main() -> int:
         missing = wanted - {item["question_id"] for item in items}
         if missing:
             print(f"[ids] not found in subset: {sorted(missing)}", file=sys.stderr)
-    print(f"[data] {len(items)} temporal-reasoning questions", file=sys.stderr)
+    print(f"[data] {len(items)} {args.question_type} questions", file=sys.stderr)
 
     if args.orders:
         return run_orders_only(items, args)
@@ -807,7 +853,6 @@ def main() -> int:
             "cross-encoder/ms-marco-MiniLM-L-6-v2", local_files_only=True,
         )
 
-    arms = [arm.strip() for arm in args.arms.split(",") if arm.strip()]
     totals: Dict[str, Dict[str, List[float]]] = {arm: {} for arm in arms}
     solve: Dict[str, List[float]] = {"hit": [], "attempt": [], "covered": []}
     failures: List[str] = []
@@ -828,12 +873,15 @@ def main() -> int:
 
     pending: List[Tuple[Dict[str, Any], List[str]]] = []
     contexts: Dict[str, str] = {}
+    turn_coverage: Dict[str, List[int]] = {}
     for number, item in enumerate(items, 1):
         qid = item["question_id"]
         gold = item["answer_session_ids"]
         per_arm: Dict[str, List[str]] = {}
+        hits = [] if args.answer_from == "evidence" or args.answerer == "evidence" else None
         for arm in arms:
-            order = rank_sessions(corpus, qid, item["question"], arm, reranker=reranker)
+            order = rank_sessions(corpus, qid, item["question"], arm, reranker=reranker,
+                                  episode_hits=hits)
             per_arm[arm] = order
             for key, value in evidence_metrics(order, gold).items():
                 totals[arm].setdefault(key, []).append(value)
@@ -841,10 +889,38 @@ def main() -> int:
         if has_retrospective(item["question"]):
             gate[0] += 1
         best = per_arm.get("hybrid+rerank") or per_arm.get("merged") or per_arm.get("hybrid") or per_arm[arms[0]]
+        if args.answerer == "evidence":
+            assistant_chars = assistant_budget(item, args.assistant_chars)
+            baseline = render_sessions(item, best, args.context_k, args.session_chars, assistant_chars)
+            evidence = render_sessions(item, best, args.context_k, args.session_chars, assistant_chars, hits)
+            marked = [
+                turn["content"].strip()
+                for sid, session in zip(item["haystack_session_ids"], item["haystack_sessions"])
+                if sid in gold
+                for turn in session
+                if turn.get("has_answer") is True and turn["content"].strip()
+            ]
+            if marked:
+                counts = turn_coverage.setdefault(item["question_type"], [0, 0, 0, 0, 0])
+                counts[0] += 1
+                counts[1] += all(text in baseline for text in marked)
+                counts[2] += all(text in evidence for text in marked)
+                counts[3] += len(baseline)
+                counts[4] += len(evidence)
+            if number % 50 == 0:
+                print(f"[evidence] {number}/{len(items)}", file=sys.stderr)
+            continue
         if client is not None:
             if args.answer_from == "context":
+                corpus.memories[qid].reranker = reranker
                 contexts[qid] = corpus.memories[qid].inject(
-                    item["question"], k=args.context_k, max_chars=30000,
+                    item["question"], now=parse_stamp(item["question_date"]),
+                    k=args.context_k, max_chars=30000, mark_agenda=False,
+                )
+            elif args.answer_from == "evidence":
+                contexts[qid] = render_sessions(
+                    item, best, args.context_k, args.session_chars,
+                    assistant_budget(item, args.assistant_chars), hits,
                 )
             pending.append((item, best))
             continue
@@ -869,6 +945,12 @@ def main() -> int:
             solve["covered"].append(0.0)
         if number % 25 == 0:
             print(f"[run] {number}/{len(items)}", file=sys.stderr)
+
+    if args.answerer == "evidence":
+        for kind, (total, baseline, evidence, old_chars, new_chars) in sorted(turn_coverage.items()):
+            print(f"{kind}: all marked turns {baseline}/{total} -> {evidence}/{total}; "
+                  f"mean characters {old_chars // total} -> {new_chars // total}")
+        return 0
 
     if client is not None and pending:
         _answer_all(client, pending, args, solve, failures, contexts)

@@ -134,6 +134,19 @@ class ChromaEpisodeIndex:
     def count(self) -> int:
         return int(self.collection.count())
 
+    def existing_ids(self, episode_ids: Iterable[str]) -> set:
+        """Which of these ids are already indexed.
+
+        Repair needs the complement: a failed upsert leaves the episode in
+        SQLite but not in the collection, and nothing ever retries it — the
+        store silently drifts towards lexical-only recall.
+        """
+        ids = [str(x) for x in episode_ids if x]
+        if not ids:
+            return set()
+        found = self.collection.get(ids=ids, include=[])
+        return {str(x) for x in (found.get("ids") or [])}
+
     def close(self) -> None:
         # PersistentClient owns an internal client; there is no public close in
         # older Chroma versions. Let process teardown handle it.

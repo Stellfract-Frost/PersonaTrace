@@ -33,18 +33,49 @@ def test_hash_kv_zset_basics(db):
     assert b.hgetall("belief:u:1")["hits"] == "2"
     assert b.hincrby("fence:u", "seq") == 1
     assert b.hincrby("fence:u", "seq") == 2
-
     b.zadd("timeline:u", {"a": 10, "b": 30})
     assert [m for m, _ in b.zrangebyscore("timeline:u", 0, 20)] == ["a"]
     b.ztrim_last("timeline:u", 1)
     assert b.zcard("timeline:u") == 1
-
     b.set("lock:u", "tok", ttl=1)
     assert b.get("lock:u") == "tok"
     assert b.setnx("lock:u", "other") is False
     b.delete("lock:u")
     assert b.setnx("lock:u", "other") is True
 
+
+def test_replacement_rolls_back_current_history_and_evidence(db, monkeypatch):
+    path, backend = db
+    memory = MemoryV2(backend=backend, user_id="replacement")
+    old = memory.observe("style_notes", "先给摘要", evidence_text="旧偏好原话", ts=100)
+    store_version = memory._record_version
+
+    def fail_after_version(belief):
+        store_version(belief)
+        if belief.id != old.id:
+            raise RuntimeError("commit interrupted")
+
+    monkeypatch.setattr(memory, "_record_version", fail_after_version)
+    with pytest.raises(RuntimeError, match="commit interrupted"):
+        memory.observe("style_notes", "提供更详细的分析", evidence_text="新偏好原话", supersedes=old.id, ts=200)
+    reopened = SQLiteBackend(path)
+    try:
+        reader = MemoryV2(backend=reopened, user_id="replacement")
+        active, = reader.state(as_of=200, expand=1)
+        assert (active["id"], active["evidence_texts"], active["invalid_at_ts"]) == (old.id, ["旧偏好原话"], None)
+        assert reopened.zcard(reader._hk(old.id)) == 1
+        assert not reopened._conn.execute(
+            "SELECT 1 FROM t_hash WHERE value=?", ("新偏好原话",),
+        ).fetchone()
+        replacement = reader.observe("style_notes", "提供更详细的分析", evidence_text="新偏好原话", supersedes=old.id, ts=200)
+        retry = memory.observe("style_notes", "提供更详细的分析", evidence_text="新偏好原话", supersedes=old.id, ts=200)
+        assert retry.id == replacement.id and retry.hits == 1
+        current, = memory.state(as_of=200, expand=1)
+        assert (current["id"], current["evidence_texts"]) == (replacement.id, ["新偏好原话"])
+        historical, = memory.state(as_of=100, expand=1)
+        assert (historical["id"], historical["evidence_texts"]) == (old.id, ["旧偏好原话"])
+    finally:
+        reopened.close()
 
 def test_ttl_release(db):
     _, b = db

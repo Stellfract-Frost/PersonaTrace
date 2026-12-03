@@ -185,6 +185,15 @@ def _locked(method):
     return wrapper
 
 
+def _transactional_write(method):
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock, self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            return method(self, *args, **kwargs)
+    return wrapper
+
+
 class IntentStore:
     """SQLite-backed intention ledger.
 
@@ -260,6 +269,12 @@ class IntentStore:
                     detail TEXT NOT NULL DEFAULT '',
                     ts REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS intent_deliveries (
+                    user_id TEXT NOT NULL,
+                    delivery_id TEXT NOT NULL,
+                    intention_id TEXT NOT NULL,
+                    PRIMARY KEY (user_id, delivery_id)
+                );
                 CREATE TABLE IF NOT EXISTS agenda_meta (
                     user_id TEXT PRIMARY KEY,
                     last_proactive_at REAL
@@ -273,7 +288,7 @@ class IntentStore:
             self.conn.commit()
 
     # ---------------------------------------------------------------- writes
-    @_locked
+    @_transactional_write
     def upsert(
         self,
         user_id: str,
@@ -297,10 +312,15 @@ class IntentStore:
         status: Optional[str] = None,
         needs_confirmation: bool = False,
         now: Any = None,
+        delivery_id: str = "",
+        linked_intention_ids: Iterable[str] = (),
     ) -> Intent:
         title = (title or "").strip()
         if not title:
             raise ValueError("intent title is empty")
+        applied = self.get_delivery(user_id, delivery_id) if delivery_id else None
+        if applied is not None:
+            return applied
         tz = tz or self.default_tz
         granularity = granularity if granularity in ("day", "datetime") else "day"
         due_kind = due_kind if due_kind in ("start", "end", "day") else "day"
@@ -315,6 +335,17 @@ class IntentStore:
         key = f"{user_id}:{title.lower()}:{local_date}:{rrule or ''}"
         iid = str(uuid.uuid5(uuid.NAMESPACE_DNS, key))
         existing = self._row(iid)
+        if any(":" in part for part in (user_id, title, rrule or "")) and not (
+            existing and existing["user_id"] == user_id and existing["title"].lower() == title.lower()
+            and (existing["rrule"] or "") == (rrule or "")
+        ):
+            key = json.dumps(["intention", user_id, title.lower(), local_date, rrule or ""])
+            iid = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+            existing = self._row(iid)
+        if existing and iid in linked_intention_ids:
+            if delivery_id:
+                self._record_delivery(user_id, delivery_id, iid)
+            return Intent.from_row(existing)
         if existing:
             old_due = existing["due_at"]
             new_status = status or existing["status"]
@@ -376,8 +407,26 @@ class IntentStore:
             self._log(iid, "created", json.dumps({
                 "title": title, "due_at": due, "kind": kind,
             }, ensure_ascii=False), now_ts)
-        self.conn.commit()
+        if delivery_id:
+            self._record_delivery(user_id, delivery_id, iid)
         return self.get(iid)  # type: ignore[return-value]
+
+    def get_delivery(self, user_id: str, delivery_id: str) -> Optional[Intent]:
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT intentions.* FROM intent_deliveries JOIN intentions
+                     ON intentions.id=intent_deliveries.intention_id
+                   WHERE intentions.user_id=intent_deliveries.user_id
+                     AND intent_deliveries.user_id=? AND intent_deliveries.delivery_id=?""",
+                (user_id, delivery_id),
+            ).fetchone()
+        return Intent.from_row(row) if row else None
+
+    def _record_delivery(self, user_id: str, delivery_id: str, intent_id: str) -> None:
+        self.conn.execute(
+            "INSERT INTO intent_deliveries(user_id, delivery_id, intention_id) VALUES (?, ?, ?)",
+            (user_id, delivery_id, intent_id),
+        )
 
     @_locked
     def reschedule(self, intent_id: str, due_at: Any, *, now: Any = None) -> Optional[Intent]:
@@ -611,9 +660,10 @@ class IntentStore:
     ) -> Dict[str, Any]:
         now_ts = _to_epoch(now, self.default_tz) if now is not None else time.time()
         now_ts = float(now_ts if now_ts is not None else time.time())
-        self.sweep(user_id, now=now_ts)
         items: List[Dict[str, Any]] = []
         for row in self.list(user_id, statuses=OPEN_STATUSES):
+            if row.created_at > now_ts:
+                continue
             if row.status == "proposed" and not include_proposed:
                 continue
             for due in self._due_candidates(row, now_ts, horizon_days):

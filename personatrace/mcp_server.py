@@ -5,7 +5,7 @@
 2. 整个协议本机要用到的只有 initialize / tools/list / tools/call / ping 四个方法，
    加起来不到 200 行，比引一个 SDK 更容易审。
 
-对外暴露十三个工具（宿主模型自己决定什么时候调，不需要把画像全量塞进上下文）：
+对外工具（宿主模型按需调用）：
   memory_state     → 此刻（或某个历史时刻）它认为你是什么状态
   memory_recall    → 按查询取用：约束与身份强制入选，其余按相关度×保持率排序
   memory_observe   → 写入一条观察（证据 + 结论），幂等
@@ -15,10 +15,13 @@
   memory_context   → 结构化读取：pinned / dated / related / cross / 短期任务
   memory_agenda    → 只读短期任务议程
   memory_turn      → 只存一轮原始对话，返回 episode_id
-  memory_episodes  → 按时间和字面回溯原始 turn
+  memory_episodes  → 按时间、字面和可选向量索引回溯原始 turn
+  memory_calculate → 对选定的同单位十进制数求和或求差
   memory_routine_probe    → 只读 weekly routine 的 in-turn probe 候选
   memory_routine_feedback → confirmed / denied / skipped_today / unanswered / ended
   memory_routine_label    → 显式标注 weekly routine（无动作词表）
+  memory_routine_observe  → 根据原话和活动发生时间写入待确认的节律观察
+  memory_prune            → 显式清理旧原始 turn（保留期；不碰 belief）
 
 协议层仍然零依赖；merged 工具按需加载 Pydantic + SQLite。
 
@@ -32,24 +35,65 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import subprocess
 import sys
 import threading
+import time
 import traceback
+from contextlib import redirect_stdout
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
 try:  # 作为包导入：pip install 之后 / python -m personatrace.mcp_server
-    from .memory_v2 import DEFAULT_DB_PATH, MemoryV2
+    from .config import EPISODE_MODEL_ENV, episode_index_from_env
+    from .memory_v2 import DEFAULT_DB_PATH, MemoryV2, normalize_expand
 except ImportError:  # 直接以脚本方式运行：python personatrace/mcp_server.py
-    from memory_v2 import DEFAULT_DB_PATH, MemoryV2  # type: ignore[no-redef]
+    from config import EPISODE_MODEL_ENV, episode_index_from_env
+    from memory_v2 import DEFAULT_DB_PATH, MemoryV2, normalize_expand  # type: ignore[no-redef]
 
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({PROTOCOL_VERSION})
 SERVER_INFO = {"name": "personatrace-memory", "version": "2.1.2"}
+logger = logging.getLogger(__name__)
 DEFAULT_TIMEOUT = 8.0
+TIMEOUT_ENV = "PERSONA_MCP_TIMEOUT"
+# 只有可能碰远程依赖的工具才需要更长预算：``memory_context`` 和
+# ``memory_episodes`` 在宿主注入 embed_fn / reranker / 向量索引时会发起网络
+# 调用。其余工具是纯本地 SQLite，给定长预算只会让真卡住时更难被发现。
+TOOL_TIMEOUTS: Dict[str, float] = {
+    "memory_context": 30.0,
+    "memory_episodes": 30.0,
+    # 破坏性操作更怕被半路杀掉：批量删除几千条 turn 可能超过 8s，超时中断会
+    # 留下"删了一半"的库，而宿主只看到 timeout + side_effect=unknown。
+    "memory_prune": 30.0,
+}
+VECTOR_TOOLS = frozenset({"memory_context", "memory_episodes", "memory_turn", "memory_prune"})
+VECTOR_TIMEOUT = 90.0
+# 超时错误里要如实说"有没有副作用"：读操作超时确实什么都没发生，
+# 写操作超时时 worker 已经被杀，落没落盘宿主无从判断，只能报 unknown。
+READ_ONLY_TOOLS = frozenset({
+    "memory_state", "memory_recall", "memory_predict", "memory_context",
+    "memory_agenda", "memory_episodes", "memory_routine_probe", "memory_calculate",
+})
+
+
+def _env_timeout() -> Optional[float]:
+    """Read the deployment-wide deadline; None means "not configured".
+
+    运维一旦显式设了这个变量，它就对该进程内所有工具生效（包括慢工具）——
+    "我设了 3 秒" 应该意味着 3 秒，而不是"慢工具仍然是 30 秒"。
+    """
+    raw = (os.environ.get(TIMEOUT_ENV) or "").strip()
+    if not raw:
+        return None
+    try:
+        return max(1.0, float(raw))
+    except ValueError:
+        logger.warning("%s=%r is not a number; using defaults", TIMEOUT_ENV, raw)
+        return None
 
 _mem: Optional[MemoryV2] = None
 _merged = None
@@ -80,7 +124,12 @@ def get_merged():
             db = raw_db or DEFAULT_DB_PATH
         user_id = (os.environ.get("PERSONA_USER_ID") or "default").strip() or "default"
         tz = os.environ.get("PERSONA_TZ") or "Asia/Shanghai"
-        _merged = MergedMemory(user_id=user_id, sqlite_path=db, tz=tz)
+        vector_index = None
+        try:
+            vector_index = episode_index_from_env(db)
+        except Exception:
+            logger.warning("episode vector index unavailable; using SQLite lexical retrieval", exc_info=True)
+        _merged = MergedMemory(user_id=user_id, sqlite_path=db, tz=tz, vector_index=vector_index)
     return _merged
 
 
@@ -132,10 +181,27 @@ class _ProcessRunner:
     are denied, and the worker needs no pickling of live objects.
     """
 
-    def __init__(self, timeout: float = DEFAULT_TIMEOUT) -> None:
-        self.timeout = max(0.05, float(timeout))
+    def __init__(self, timeout: Optional[float] = None) -> None:
+        # 显式传入的 timeout 优先（测试用它把期限压到 3s）；否则读环境变量。
+        # 工具级预算只在"没人显式指定"时兜底，见 _budget。
+        env = None if timeout is not None else _env_timeout()
+        self._override = env
+        self.timeout = max(0.05, float(timeout) if timeout is not None else (env or DEFAULT_TIMEOUT))
         self._proc: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
+
+    def _budget(self, name: str) -> float:
+        """Deadline for one call.
+
+        - 环境变量设了：完全听它的（运维要能一票控制）；
+        - 否则：全局默认与该工具自身预算取大者，只有会碰远程依赖的工具才更长。
+        """
+        if self._override is not None:
+            return self._override
+        tool_budget = TOOL_TIMEOUTS.get(name, 0.0)
+        if name in VECTOR_TOOLS and os.environ.get(EPISODE_MODEL_ENV, "").strip():
+            tool_budget = max(tool_budget, VECTOR_TIMEOUT)
+        return max(self.timeout, tool_budget)
 
     @staticmethod
     def _readline(proc: subprocess.Popen, timeout: float) -> Optional[str]:
@@ -217,13 +283,19 @@ class _ProcessRunner:
 
             proc = self._proc
             assert proc is not None
-            line = self._readline(proc, self.timeout)
+            budget = self._budget(name)
+            line = self._readline(proc, budget)
             if line is None:
                 self._kill()
                 return _text({
                     "error": "memory_timeout",
-                    "detail": f"超过 {self.timeout}s；隔离进程已终止，本次操作不会在后台继续",
+                    "detail": f"超过 {budget}s；隔离进程已终止，本次操作不会在后台继续",
                     "cancelled": True,
+                    # 读操作没有副作用；写操作到这里其实也已经落盘（worker 只在
+                    # 处理完才写回包），所以必须把"可能已生效"讲出来，不能让宿主
+                    # 以为是没发生而重试。
+                    "timeout_s": round(budget, 1),
+                    "side_effect": "none" if name in READ_ONLY_TOOLS else "unknown",
                 }, True)
 
             if not line:
@@ -329,42 +401,142 @@ def _as_ts(value: Any, default: Optional[float] = None) -> Optional[float]:
     raise ValueError(f"as_of 类型不支持：{type(value).__name__}")
 
 
+def _int_arg(args: Dict[str, Any], name: str, default: int,
+             *, lo: Optional[int] = None, hi: Optional[int] = None) -> int:
+    """整数参数统一收口：缺省用默认值、越界钳制、非数字报清楚的错。
+
+    以前各处直接 ``int(args.get(...))``：``limit=-1`` 会变成 ``rows[:-1]``
+    （静默少返回最后一条），``k=-1`` 会变成空结果，``"2.0"`` 直接抛
+    "invalid literal for int()" —— 三种都不是调用方想表达的意思。
+    """
+    raw = args.get(name)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        value = int(raw)
+    elif isinstance(raw, (int, float)):
+        value = int(raw)
+    else:
+        text = str(raw).strip()
+        try:
+            value = int(float(text)) if ("." in text or "e" in text.lower()) else int(text)
+        except ValueError as exc:
+            raise ValueError(f"{name} 必须是整数：{raw!r}") from exc
+    if lo is not None:
+        value = max(lo, value)
+    if hi is not None:
+        value = min(hi, value)
+    return value
+
+
+_TRUE_WORDS = frozenset({"1", "true", "yes", "on", "y", "t"})
+_FALSE_WORDS = frozenset({"0", "false", "no", "off", "n", "f", ""})
+
+
+def _bool_arg(args: Dict[str, Any], name: str, default: bool = False) -> bool:
+    """布尔参数统一收口：``bool("false")`` 是 True，会静默反转语义。
+
+    ``include_archived`` / ``allow_probe`` / ``revive`` 这类开关一旦被宿主
+    当字符串传进来（模型生成的 JSON 很常见），旧写法会把 "false" 当成"是"，
+    于是查询悄悄多带回归档条目，而且没有任何报错。
+    """
+    if name not in args or args[name] is None:
+        return default
+    raw = args[name]
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    text = str(raw).strip().lower()
+    if text in _TRUE_WORDS:
+        return True
+    if text in _FALSE_WORDS:
+        return False
+    raise ValueError(f"{name} 不是布尔值：{raw!r}")
+
+
+def _float_arg(args: Dict[str, Any], name: str, default: float,
+               *, lo: Optional[float] = None, hi: Optional[float] = None) -> float:
+    """浮点参数统一收口：越界钳制。confidence 超出 [0,1] 会让置信度乘出 1.5。"""
+    raw = args.get(name)
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        value = float(raw)
+    elif isinstance(raw, (int, float)):
+        value = float(raw)
+    else:
+        try:
+            value = float(str(raw).strip())
+        except ValueError as exc:
+            raise ValueError(f"{name} 必须是数字：{raw!r}") from exc
+    if lo is not None:
+        value = max(lo, value)
+    if hi is not None:
+        value = min(hi, value)
+    return value
+
+
 def _state(args: Dict[str, Any]) -> Any:
     import time
 
     as_of = _as_ts(args.get("as_of"))
     known_as_of = _as_ts(args.get("known_as_of"))
-    rows = get_mem().state(
+    expand = normalize_expand(args.get("expand", 0))
+    limit = _int_arg(args, "limit", 30, lo=0)
+    mem = get_mem()
+    # 先在标签层取全量（便宜），按 limit 截断之后才对留下的行回表。
+    # 以前 expand 是在 state() 内部对整个池子生效：库里 800 条就为 800 条
+    # 读 L0，最后只返回 30 条；expand 越大越慢，压到 8s 超时后宿主只看到
+    # memory_timeout，观感就是"加了 expand 什么都没有"。
+    rows = mem.state(
         as_of=as_of,
-        include_archived=bool(args.get("include_archived")),
-        include_invalidated=bool(args.get("include_invalidated")),
-        expand=int(args.get("expand", 0)),
+        include_archived=_bool_arg(args, "include_archived"),
+        include_invalidated=_bool_arg(args, "include_invalidated"),
+        expand=0,
         known_as_of=known_as_of,
     )
+    beliefs = rows[:limit]
+    enriched = 0
+    enrich = getattr(mem, "enrich", None)
+    if expand and beliefs and callable(enrich):
+        beliefs = enrich(beliefs, expand=expand)
+        enriched = len(beliefs)
     now = time.time()
     return {
         "as_of": as_of if as_of is not None else now,
         "known_as_of": known_as_of if known_as_of is not None else (as_of if as_of is not None else now),
         "count": len(rows),
-        "beliefs": rows[: int(args.get("limit", 30))],
+        "expand": expand,          # 实际生效的回表深度（越界值已被钳制）
+        "expanded": enriched,      # 真正读了 L0 的条数
+        "beliefs": beliefs,
     }
 
 
 def _recall(args: Dict[str, Any]) -> Any:
     query = str(args.get("query") or "")
+    as_of = _as_ts(args.get("as_of"), default=time.time())
+    routine_ids = None
+    if not _bool_arg(args, "include_inapplicable_routines", False):
+        merged = get_merged()
+        schedules = merged.routines.context(
+            merged.user_id, now=as_of, skip_occurrences=_skipped_occurrences(args),
+        )
+        routine_ids = [row["routine_id"] for row in schedules]
     result = get_mem().recall(
-        as_of=_as_ts(args.get("as_of")),
-        k=int(args.get("k", 10)),
-        expand=int(args.get("expand", 0)),
+        as_of=as_of,
+        k=_int_arg(args, "k", 10, lo=0),
+        expand=normalize_expand(args.get("expand", 0)),
         query=query,
         known_as_of=_as_ts(args.get("known_as_of")),
+        routine_ids=routine_ids,
     )
     return {
         "query": query,
         "pinned": result["pinned_count"],
         "hidden": result["hidden_count"],
         "items": result["shown"],
-        "note": "pinned = 约束与身份类，永远入选；hidden = 相关但被挤出预算的条数",
+        "note": "pinned = 预算内置顶的约束与身份类；hidden = 尚未展示的候选条数",
     }
 
 
@@ -376,11 +548,11 @@ def _observe(args: Dict[str, Any]) -> Any:
         if key in args:
             typed[key] = args[key]
     if "revive" in args:
-        typed["revive"] = bool(args["revive"])
+        typed["revive"] = _bool_arg(args, "revive", True)
     belief = get_mem().observe(
         args["category"], args["label"],
         track=args.get("track", "work"),
-        confidence=float(args.get("confidence", 0.5)),
+        confidence=_float_arg(args, "confidence", 0.5, lo=0.0, hi=1.0),
         evidence_id=args.get("evidence_id"),
         dimension=args.get("dimension", "identity"),
         reasoning=args.get("reasoning", ""),
@@ -411,7 +583,7 @@ def _correct(args: Dict[str, Any]) -> Any:
 
 
 def _predict(args: Dict[str, Any]) -> Any:
-    return {"predictions": get_mem().predict_next(int(args.get("window", 30)))}
+    return {"predictions": get_mem().predict_next(_int_arg(args, "window", 30, lo=1))}
 
 
 def _now_arg(args: Dict[str, Any]) -> Optional[datetime]:
@@ -443,6 +615,7 @@ def _merged_remember(args: Dict[str, Any]) -> Any:
         source=str(args.get("source") or "direct"),
         now=_now_arg(args),
         episode_id=str(args.get("episode_id") or ""),
+        operation_id=args.get("operation_id", ""),
     )
 
 
@@ -453,6 +626,7 @@ def _merged_turn(args: Dict[str, Any]) -> Any:
         source=str(args.get("source") or "direct"),
         session_id=str(args.get("session_id") or ""),
         now=_now_arg(args),
+        operation_id=args.get("operation_id", ""),
     )
 
 
@@ -462,23 +636,64 @@ def _merged_episodes(args: Dict[str, Any]) -> Any:
             str(args.get("query") or ""),
             after=args.get("after"),
             before=args.get("before"),
-            limit=int(args.get("limit", 3)),
+            limit=_int_arg(args, "limit", 3, lo=0),
         )
     }
 
 
 def _merged_routine_probe(args: Dict[str, Any]) -> Any:
     return {"items": get_merged().routine_probes(
-        now=_now_arg(args), limit=int(args.get("limit", 3)),
+        now=_now_arg(args), limit=_int_arg(args, "limit", 3, lo=0),
     )}
+
+
+def _merged_routine_observe(args: Dict[str, Any]) -> Any:
+    basis = args.get("window_basis", "event_time")
+    required = ("action", "episode_id") if basis == "report_time" else ("action", "episode_id", "occurrence_date")
+    if not all(isinstance(args.get(key), str) and args[key].strip() for key in required):
+        raise ValueError(f"Required observation fields: {', '.join(required)}")
+    return get_merged().observe_routine(
+        args["action"], episode_id=args["episode_id"], occurrence_date=args.get("occurrence_date"),
+        time=args.get("time"), phase=args.get("phase", "start"), window_basis=basis,
+        weekdays=args.get("weekdays"), interval=_int_arg(args, "interval", 1), now=_now_arg(args),
+    )
+
+
+def _merged_prune(args: Dict[str, Any]) -> Any:
+    """Explicit retention sweep for raw turns.
+
+    Destructive, so it is its own tool rather than a side effect of a read:
+    ``memory_episodes`` must never delete. Beliefs are not touched — only the
+    verbatim turns — which means an old belief's ``expand`` degrades to
+    ``evidence_missing`` afterwards. That trade-off is stated in the response
+    instead of being discovered later.
+    """
+    if args.get("now") == "" or args.get("max_age_days") == "" or isinstance(args.get("max_age_days"), bool):
+        raise ValueError("Invalid retention window")
+    days = _float_arg(args, "max_age_days", 90.0, lo=0.0)
+    if days <= 0:
+        # EpisodeStore.prune 的既有约定是 "<=0 什么都不删"。在这里把它钳成
+        # 1 天会把 no-op 变成"删掉除今天以外的全部原文"——破坏性语义反转，
+        # 所以显式拒绝，而不是替调用方猜。
+        raise ValueError("max_age_days 必须大于 0；0 或负数不会删除任何东西")
+    merged = get_merged()
+    removed = merged.prune_episodes(max_age_days=days, now=_now_arg(args))
+    return {
+        "removed": removed,
+        "pending_vector_deletions": merged.episodes.pending_vector_deletions(merged.user_id),
+        "max_age_days": days,
+        "note": "只删原始 turn，不删 belief；被删 turn 对应的 expand 会返回 evidence_missing",
+    }
 
 
 def _merged_routine_feedback(args: Dict[str, Any]) -> Any:
     return get_merged().routine_feedback(
-        str(args.get("probe_id") or ""),
+        str(args.get("occurrence_id") or args.get("probe_id") or ""),
         str(args.get("result") or ""),
         now=_now_arg(args),
         note=str(args.get("note") or ""),
+        replacement_date=str(args.get("replacement_date") or ""),
+        revises=str(args.get("revises") or ""),
     )
 
 
@@ -486,35 +701,54 @@ def _merged_routine_label(args: Dict[str, Any]) -> Any:
     return get_merged().label_routine(
         str(args.get("action") or ""),
         time=str(args.get("time") or "09:00"),
+        phase=args.get("phase", "start"),
         weekdays=args.get("weekdays") or (),
-        interval=int(args.get("interval", 1)),
+        interval=_int_arg(args, "interval", 1),
         anchor_date=args.get("anchor_date"),
         valid_from=args.get("valid_from"),
         valid_until=args.get("valid_until"),
         exdates=args.get("exdates") or (),
         rdates=args.get("rdates") or (),
         status=str(args.get("status") or "candidate"),
-        confidence=float(args.get("confidence", 0.55)),
-        allow_probe=bool(args.get("allow_probe", True)),
+        confidence=_float_arg(args, "confidence", 0.55, lo=0.0, hi=1.0),
+        allow_probe=_bool_arg(args, "allow_probe", True),
         sensitivity=str(args.get("sensitivity") or ""),
         note=str(args.get("note") or ""),
+        episode_id=str(args.get("episode_id") or ""),
         now=_now_arg(args),
     )
+
+
+def _skipped_occurrences(args: Dict[str, Any]) -> list[str]:
+    skipped = args.get("skip_occurrences", [])
+    if not isinstance(skipped, list) or not all(isinstance(key, str) for key in skipped):
+        raise ValueError("skip_occurrences must be an array of occurrence IDs")
+    return skipped
 
 
 def _merged_context(args: Dict[str, Any]) -> Any:
     return get_merged().build_context(
         str(args.get("query") or ""),
-        k=int(args.get("k", 4)),
+        k=_int_arg(args, "k", 4, lo=0),
         now=_now_arg(args),
+        skip_occurrences=_skipped_occurrences(args),
+        include_probes=_bool_arg(args, "include_probes", True),
     ).to_dict()
 
 
 def _merged_agenda(args: Dict[str, Any]) -> Any:
     return get_merged().agenda(
         now=_now_arg(args),
-        max_lines=int(args.get("max_lines", 6)),
+        max_lines=_int_arg(args, "max_lines", 6, lo=0),
     )
+
+
+def _calculate(args: Dict[str, Any]) -> Any:
+    if __package__:
+        from .arithmetic import calculate
+    else:
+        from arithmetic import calculate
+    return calculate(args.get("operation"), args.get("values"), args.get("unit", ""))
 
 
 def _debug_sleep(args: Dict[str, Any]) -> Any:
@@ -536,9 +770,12 @@ RAW_HANDLERS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "memory_agenda": _merged_agenda,
     "memory_turn": _merged_turn,
     "memory_episodes": _merged_episodes,
+    "memory_calculate": _calculate,
     "memory_routine_probe": _merged_routine_probe,
+    "memory_routine_observe": _merged_routine_observe,
     "memory_routine_feedback": _merged_routine_feedback,
     "memory_routine_label": _merged_routine_label,
+    "memory_prune": _merged_prune,
     "__sleep__": _debug_sleep,
 }
 
@@ -560,13 +797,13 @@ TOOLS = [
                 "include_invalidated": {"type": "boolean", "description": "是否包含已失效（被纠正/取代）的条目，调试用"},
                 "limit": {"type": "integer", "default": 30},
                 "expand": {"type": "integer", "minimum": 0, "maximum": 5, "default": 0,
-                           "description": "回表深度：0=只返回标签层；>0=附带 reasoning 与 N 条原文片段"},
+                           "description": "原文条数：reasoning 与 evidence_count 总是返回；N>0 才为返回的条目再读最近 N 条 L0 原话（读不到时 evidence_missing 给出条数）"},
             },
         },
     },
     {
         "name": "memory_recall",
-        "description": "按查询取用记忆：约束与身份类强制入选，其余按相关度×保持率排序，返回被隐藏的条数。",
+        "description": "按相关度、保持率和当前适用的节律取用记忆，返回被隐藏的条数。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -574,9 +811,13 @@ TOOLS = [
                 "as_of": {"type": ["number", "string"]},
                 "known_as_of": {"type": ["number", "string"],
                                 "description": "事务时间；不传=与 as_of 相同（真快照）"},
+                "include_inapplicable_routines": {"type": "boolean", "default": False,
+                                                  "description": "审计时可包含当前时窗不适用的节律偏好"},
+                "skip_occurrences": {"type": "array", "items": {"type": "string"},
+                                     "description": "本轮跳过的节律发生 ID"},
                 "k": {"type": "integer", "default": 10},
                 "expand": {"type": "integer", "minimum": 0, "maximum": 5, "default": 0,
-                           "description": "回表深度：命中后才读原文，0 表示不做深浅读"},
+                           "description": "原文条数：0=标签+语境（不读 L0）；N=只为入选条目再读最近 N 条原话"},
             },
             "required": ["query"],
         },
@@ -646,6 +887,8 @@ TOOLS = [
                             "reasoning": {"type": "string"},
                             "evidence_text": {"type": "string"},
                             "due": {"type": "string"},
+                            "routine_id": {"type": "string", "description": "情境偏好适用的节律 ID"},
+                            "supersedes": {"type": "string", "description": "用户明确改口时，填同范围的旧 belief ID"},
                         },
                         "required": ["category", "label"],
                     },
@@ -669,19 +912,23 @@ TOOLS = [
                 },
                 "source": {"type": "string", "enum": ["direct", "bridge", "console"], "default": "direct"},
                 "episode_id": {"type": "string", "description": "可选：把写入挂到 memory_turn 返回的 episode"},
+                "operation_id": {"type": "string", "maxLength": 128, "description": "重试同一结构化写入时复用的 ID"},
                 "now": {"type": ["number", "string"], "description": "UNIX 秒或 ISO；不传=现在"},
             },
         },
     },
     {
         "name": "memory_context",
-        "description": "按查询返回结构化上下文：pinned / dated / related / cross / 短期任务。不拼 prompt，不改变 anti-nag 状态。",
+        "description": "返回通用记忆、短期任务、历史对话证据和 routine_context。证据带日期和来源；belief_updates 标记原话里已失效的结论以及已知的当前替代。情境是推测，用户本轮明确要求优先。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string"},
+                "include_probes": {"type": "boolean", "default": True, "description": "本轮是否接受可选的节律追问"},
                 "k": {"type": "integer", "default": 4},
                 "now": {"type": ["number", "string"]},
+                "skip_occurrences": {"type": "array", "items": {"type": "string"},
+                                     "description": "本次查询临时排除的情境发生 ID"},
             },
             "required": ["query"],
         },
@@ -704,6 +951,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "user_msg": {"type": "string", "minLength": 1},
+                "operation_id": {"type": "string", "maxLength": 128, "description": "重试存储同一轮对话时复用的 ID"},
                 "ai_reply": {"type": "string", "default": ""},
                 "session_id": {"type": "string", "default": ""},
                 "source": {"type": "string", "enum": ["direct", "bridge", "console"], "default": "direct"},
@@ -714,7 +962,7 @@ TOOLS = [
     },
     {
         "name": "memory_episodes",
-        "description": "回溯检索原始 turn：按字面 + 时间范围，返回 user/assistant 原文与关联的 belief/意向 id。",
+        "description": "回溯检索原始 turn：按字面、时间和可选语义索引，返回 user/assistant 原文与关联的 belief/意向 id。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -723,6 +971,26 @@ TOOLS = [
                 "before": {"type": ["number", "string"]},
                 "limit": {"type": "integer", "default": 3},
             },
+        },
+    },
+    {
+        "name": "memory_routine_observe",
+        "description": "记录本人已开始或结束的活动。有确切时间时传当地日期及时分。原话只说刚开始或刚结束时可用 report_time，从原消息生成聊天窗口。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "minLength": 1},
+                "episode_id": {"type": "string", "minLength": 1},
+                "occurrence_date": {"type": "string", "format": "date"},
+                "time": {"type": "string", "description": "活动当地时间 HH:MM"},
+                "phase": {"type": "string", "enum": ["start", "end"]},
+                "window_basis": {"type": "string", "enum": ["event_time", "report_time"]},
+                "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7}},
+                "interval": {"type": "integer", "enum": [1, 2]},
+                "now": {"type": ["number", "string"], "description": "观察的记录时间，默认沿用原话时间"},
+            },
+            "required": ["action", "episode_id"],
+            "anyOf": [{"required": ["occurrence_date"]}, {"required": ["window_basis"], "properties": {"window_basis": {"const": "report_time"}}}],
         },
     },
     {
@@ -738,16 +1006,20 @@ TOOLS = [
     },
     {
         "name": "memory_routine_feedback",
-        "description": "回传 probe 结果：confirmed / denied / skipped_today / unanswered / ended。沉默不是 confirmed。",
+        "description": "实际发问后回传 asked。用户明确说只是这一次用 one_off，今天没做用 skipped_today，往后不再做用 ended。肯定回答用 confirmed，问过而被略过用 unanswered。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "probe_id": {"type": "string"},
-                "result": {"type": "string", "enum": ["confirmed", "denied", "skipped_today", "unanswered", "ended"]},
+                "occurrence_id": {"type": "string"},
+                "result": {"type": "string", "enum": ["asked", "confirmed", "one_off", "denied", "skipped_today", "rescheduled", "unanswered", "ended"]},
+                "replacement_date": {"type": "string", "description": "改期到哪一当地日期（YYYY-MM-DD），沿用原时刻"},
+                "revises": {"type": "string", "description": "修订该次最近的反馈时，填原 result"},
                 "note": {"type": "string", "default": ""},
                 "now": {"type": ["number", "string"]},
             },
-            "required": ["probe_id", "result"],
+            "required": ["result"],
+            "anyOf": [{"required": ["probe_id"]}, {"required": ["occurrence_id"]}],
         },
     },
     {
@@ -758,6 +1030,7 @@ TOOLS = [
             "properties": {
                 "action": {"type": "string", "minLength": 1},
                 "time": {"type": "string", "default": "09:00"},
+                "phase": {"type": "string", "enum": ["start", "end"]},
                 "weekdays": {"type": "array", "items": {"type": "integer", "minimum": 1, "maximum": 7}},
                 "interval": {"type": "integer", "enum": [1, 2], "default": 1},
                 "anchor_date": {"type": ["number", "string"]},
@@ -769,10 +1042,37 @@ TOOLS = [
                 "confidence": {"type": "number", "default": 0.55},
                 "allow_probe": {"type": "boolean", "default": True},
                 "sensitivity": {"type": "string", "default": ""},
+                "episode_id": {"type": "string", "description": "用户标注节律的原始 episode"},
                 "note": {"type": "string", "default": ""},
                 "now": {"type": ["number", "string"]},
             },
             "required": ["action"],
+        },
+    },
+    {
+        "name": "memory_calculate",
+        "description": "按已核对的证据选择数字、去掉重复事件，统一单位后调用。sum 求和，difference 用第一项减第二项。工具只执行给定运算。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operation": {"type": "string", "enum": ["sum", "difference"]},
+                "values": {"type": "array", "minItems": 2, "maxItems": 32,
+                           "items": {"type": "string", "maxLength": 40}},
+                "unit": {"type": "string", "maxLength": 40},
+            },
+            "required": ["operation", "values"],
+        },
+    },
+    {
+        "name": "memory_prune",
+        "description": "显式清理旧的原始 turn（保留期）。只删 episode，不删 belief；删掉后对应条目的 expand 会返回 evidence_missing。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "max_age_days": {"type": "number", "minimum": 1, "default": 90,
+                                 "description": "早于这么多天的原始 turn 会被删除"},
+                "now": {"type": ["number", "string"]},
+            },
         },
     },
 ]
@@ -905,10 +1205,13 @@ def main() -> int:
             except json.JSONDecodeError:
                 resp = _error(None, -32700, "parse error")
             else:
-                if isinstance(msg, list):
-                    resp = _handle_batch(msg, runner)
-                else:
-                    resp = _safe_handle(msg, runner)
+                # Optional model libraries can print while running in-process.
+                # The stdio protocol reserves stdout for JSON-RPC responses.
+                with redirect_stdout(sys.stderr):
+                    if isinstance(msg, list):
+                        resp = _handle_batch(msg, runner)
+                    else:
+                        resp = _safe_handle(msg, runner)
 
             if resp is not None:
                 try:

@@ -59,9 +59,10 @@ class BeliefOut(BaseModel):
     hits: int
     evidence: List[str]
     needs_review: bool
-    reasoning: Optional[str] = None          # 仅在 expand>0 时返回
+    reasoning: Optional[str] = None          # 标签层常带（不额外读盘）
     evidence_count: Optional[int] = None
     evidence_texts: Optional[List[str]] = None
+    evidence_missing: Optional[int] = None   # expand>0 时读不到原文的条数
 
 
 class StateOut(BaseModel):

@@ -88,3 +88,42 @@ def test_humanize_due_english():
     line = render_time_line(ROWS[0], now=NOW, tz=TZ, lang="en")
     assert "due today" in line
 
+
+
+def test_time_facet_catches_questions_but_not_bare_windows():
+    """fac 只回答"在问时间"：窗口词经实测会污染 top3（-2pt），有意不收。"""
+    from personatrace.facet import detect_time_intent, has_time_intent
+
+    for query in ("什么时间交", "大概要多久", "多长时间能搞定", "我那个 deadline 是几号"):
+        assert has_time_intent(query), query
+
+    # 未来窗口词不进 facet：time_bucket 按"离现在最近"排序、不看 query，
+    # 开了桶就会把最近的 due 顶到前三（fixture 实测 recall@3 62% → 60%）。
+    for query in ("年底前有什么计划", "这周要完成什么", "下个月有什么要交的"):
+        assert not has_time_intent(query), query
+
+    # 习惯优先于时间：平时几点睡不该被当成"截止日期"查询
+    habit = detect_time_intent("平时几点睡")
+    assert habit.is_habit and not habit.is_time
+    assert detect_time_intent("每天几点睡").is_habit
+    # 裸"今天"不算（"今天好累"是闲聊）
+    assert not has_time_intent("今天好累")
+    assert not has_time_intent("介绍一下你自己")
+
+
+def test_past_events_read_as_narrative_not_overdue():
+    """过去事件不能被讲成"已过期"：那会让模型把回忆说成没做到的事。"""
+    past_row = {"label": "上周五去了海边", "time_kind": "past",
+                "due_at_ts": ts(10, 16), "time_raw": "上周五"}
+    line = render_time_line(past_row, now=NOW)
+    assert "发生在" in line
+    assert "已过期" not in line
+
+    same_day = {"label": "今天出发", "time_kind": "past", "due_at_ts": ts(10, 23)}
+    assert "发生在 今天" in render_time_line(same_day, now=NOW)
+
+    # 未来窗口仍走"截止"，英文同理
+    due_row = {"label": "周五要演示", "time_kind": "due", "due_at_ts": ts(10, 28)}
+    assert "截止" in render_time_line(due_row, now=NOW)
+    assert "happened" in render_time_line(past_row, now=NOW, lang="en")
+    assert "overdue" not in render_time_line(past_row, now=NOW, lang="en")

@@ -279,3 +279,18 @@ def test_existing_time_expressions_unchanged():
     assert parse_due("上周五去了海边", now, TZ).kind == "past"
     for raw in ("下周三", "next Wednesday", "三天后", "明天下午三点", "月底", "今晚"):
         assert parse_due(raw, now, TZ) is not None, raw
+
+
+def test_five_point_integer_confidence_is_scaled():
+    """整数 2..5 是 5 分制：3 分必须存成 0.6，不能当成"完全确定"。"""
+    from personatrace.schema import BeliefIn, coerce_in
+
+    assert BeliefIn(category="likes", label="喜欢猫", confidence=2).confidence == 0.4
+    assert BeliefIn(category="likes", label="喜欢猫", confidence=3).confidence == 0.6
+    assert BeliefIn(category="likes", label="喜欢猫", confidence=4).confidence == 0.8
+    assert BeliefIn(category="likes", label="喜欢猫", confidence=5).confidence == 1.0
+    # 两个入口必须给同一个答案
+    assert coerce_in({"category": "likes", "label": "喜欢猫", "confidence": 3}).confidence == 0.6
+    # 既有的"1.5 是写坏的 0..1 → 钳住"行为保持不变
+    assert BeliefIn(category="likes", label="喜欢猫", confidence=1.5).confidence == 1.0
+    assert BeliefIn(category="likes", label="喜欢猫", confidence=85).confidence == 0.85

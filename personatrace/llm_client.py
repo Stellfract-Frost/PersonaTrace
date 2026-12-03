@@ -9,6 +9,10 @@ import logging
 from typing import List, Dict, Any, Optional
 from .config import PersonaConfig
 logger = logging.getLogger(__name__)
+
+DEFAULT_HTTP_TIMEOUT = 120.0
+
+
 class LLMClient:
     """OpenAI-compatible LLM client.
     Works with OpenAI, DeepSeek, Moonshot, Together AI, or any service
@@ -33,6 +37,7 @@ class LLMClient:
         temperature: float = 0.7,
         model: Optional[str] = None,
         thinking: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> str:
         """Send a chat request and return the text response.
         Args:
@@ -43,6 +48,10 @@ class LLMClient:
             thinking: ``"enabled"`` / ``"disabled"``; None leaves the provider
                 default. DeepSeek enables thinking by default, so evaluation
                 runs that want a plain answer must pass ``"disabled"``.
+            timeout: per-call HTTP timeout in seconds; None keeps 120s. Hosts
+                that run extraction inside their own deadline pass the
+                remaining budget here, so a slow provider fails on their terms
+                instead of hanging the pipeline.
         Returns:
             LLM-generated text response
         Raises:
@@ -73,7 +82,10 @@ class LLMClient:
         if thinking:
             payload["thinking"] = {"type": thinking}
         try:
-            resp = requests.post(url, json=payload, headers=headers, timeout=120)
+            resp = requests.post(
+                url, json=payload, headers=headers,
+                timeout=DEFAULT_HTTP_TIMEOUT if timeout is None else max(1.0, float(timeout)),
+            )
             resp.raise_for_status()
             data = resp.json()
             self.last_usage = data.get("usage") or {}
@@ -86,6 +98,8 @@ class LLMClient:
         messages: List[Dict[str, str]],
         max_tokens: int = 8192,
         model: Optional[str] = None,
+        thinking: Optional[str] = None,
+        timeout: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         """Send a chat request and parse the JSON response.
         Automatically extracts ```json code blocks or bare JSON objects.
@@ -94,12 +108,18 @@ class LLMClient:
             max_tokens: max tokens to generate
             model: override the default model
             thinking: ``"enabled"`` / ``"disabled"``; None leaves the provider
-                default. DeepSeek enables thinking by default, so evaluation
-                runs that want a plain answer must pass ``"disabled"``.
+                default. Providers that reason by default spend output budget
+                on thinking, which truncates the JSON and makes the whole
+                extract look like "nothing to remember" — pass ``"disabled"``
+                when the caller only needs the object.
+            timeout: per-call HTTP timeout in seconds; None keeps the default.
         Returns:
             Parsed JSON dict, or None if parsing fails
         """
-        text = self.chat(messages, max_tokens=max_tokens, model=model)
+        text = self.chat(
+            messages, max_tokens=max_tokens, model=model,
+            thinking=thinking, timeout=timeout,
+        )
         return extract_json(text)
 def extract_json(text: str) -> Optional[Dict[str, Any]]:
     """Extract a JSON object from text.

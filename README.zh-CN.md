@@ -1,160 +1,63 @@
 # PersonaTrace
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![MCP](https://img.shields.io/badge/MCP-ready-4B5563)](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/MCP.md)
+[![MCP](https://img.shields.io/badge/MCP-ready-4B5563)](docs/MCP.md)
 
-**一个记得「现在还成立什么、什么快到期、为什么记它」的记忆层。**
+**给 AI 应用的本地记忆库。记住用户说过什么、现在还适用什么，以及判断的依据。**
 
-[English](README.md)
+[English](README.md) · [快速开始](#快速开始) · [MCP 接入](docs/MCP.md) · [评测与同类对照](docs/LONGMEMEVAL.md)
 
-PersonaTrace 不是聊天机器人，也不是 agent harness。
-它只做记忆：宿主负责模型、prompt、UI、语气和主动行为。
+## 为什么做这个项目
 
-记忆的单位不是「事实」，而是**在某段时间内成立的事实**：有生效时间、保持率、
-证据，以及可选的到期时间。一次性承诺单独放在 intention 里，生命周期按天/小时算，
-不按长期画像的 retention 算。
+**AI 平时只知道它收到的信息。两次对话之间，人正在做什么，通常是未知的。** 一个人每周二晚上排练，这条规律可以帮助手决定怎么回答。今天是否真的在排练，仍要看本轮的信息。
 
-## 两个目的
+比如用户说过「周二排练时，帮我先说结论」。他下次在周二 19 点只问「帮我看看这份方案」，宿主可以先给摘要，也可以保持对当下活动的不确定。换到周三，那条排练偏好就不生效。他说「今天排练取消，详细讲讲」，今天的例外和本轮要求优先。之后真改了偏好，下一次按新偏好回答，历史里仍能查到旧版本和两次原话。
 
-这个项目有两个目的。第一个是做一个**可检查的轻量记忆内核**：一个 SQLite 文件、
-写入不调 LLM、不依赖图数据库。
+[运行四种情境的演示](scripts/demo_correction.py)。它会展示 PersonaTrace 实际提供给宿主的记忆。
 
-第二个是把做它时踩过的坑写下来。这里的每一个预算、融合规则和状态转换，都是拿一次
-失败的评测换来的，而大部分失败光看代码是看不出来的。它们记录在
-[docs/PITFALLS.zh-CN.md](docs/PITFALLS.zh-CN.md)，希望后来者不用再交一遍学费。
+## 它能做什么
 
-## 它记什么
+| 用途 | PersonaTrace 返回什么 |
+|---|---|
+| 用户改口 | 当前有效的偏好、旧版本和原话。宿主可用 `supersedes` 指明被替换的记录，同一操作的重试可以复用 ID。 |
+| 条件偏好和临时例外 | 已确认的每周情境、在该时段适用的偏好、当天取消或改期后的结果。 |
+| 短期事项 | 带期限的待办和议程，支持完成、取消和过期。 |
+| 找回过去说过的话 | 带日期、说话人和来源的对话证据，包括与个性化推荐相关的原话。 |
 
-| 类型 | 例子 | 生命周期 |
-|---|---|---|
-| Belief | 偏好、身份、约束、项目、目标、习惯 | 按类别算保持率；归档不删除 |
-| Intention | 后天要上课、周五交报告 | due + grace；`done / cancelled / expired` |
-| Evidence | 结论对应的原话 | 命中后才回表读 |
-| Episode | 原始 user/assistant turn | SQLite；按时间和字面回溯 |
-| Routine | 每周二 19:00 上课 | weekly recurrence + 学期/例外 + probe 状态 |
-| Mention | 别人说他最近在考研 | 和第一人称事实分开，衰减更快 |
+结构化读写默认用 SQLite，宿主提供需要保存的结论，记忆层处理它的时间、状态和依据。宿主负责模型、回复和是否开口。也可以在现有助手旁边只接管偏好、例外和改口。
 
-合并路径使用 **17 类 belief**，两轨：
+## 快速开始
 
-```text
-work:    explicit_facts expertise projects goals likes dislikes constraints
-persona: identity traits interests style_notes behavior_patterns
-         decision_style interpersonal boundaries habit state
-```
-
-## 检索
-
-```text
-query
-  ├─ pinned: boundaries / constraints / identity
-  ├─ semantic: lexical IDF + vector cosine (candidate-set normalized)
-  ├─ time facet: due/range rows for time-intent queries
-  ├─ cross-category: items from categories not already selected
-  └─ evidence on demand: reasoning + original sentence for the first hits
-```
-
-`score = (0.15 + 0.85 * similarity) * (0.35 + 0.65 * retention)`
-
-时间问题不是靠更强的 embedding 解决的，而是靠把日期写进 typed 字段、再查这个字段。
-时间桶是条件旁路，不是第二个检索器。
-
-## 安装
+从当前仓库安装，Python 3.10+。
 
 ```bash
-# Recommended: Chroma + an embedding model
-pip install "personatrace[vector]"
-
-# Minimal install: lexical/time fallback only
-pip install personatrace
+python -m pip install -e .
+python -m scripts.demo_correction
 ```
 
-Python 3.10+。belief 内核只用标准库；合并 facade 用 Pydantic；默认 SQLite，
-不需要 Redis。
-
-### 推荐装上 Chroma episode 索引
-
-SQLite 是 episode 的 source of truth；Chroma 是推荐的语义候选索引。除非你明确
-只想要字面/时间兜底，否则建议安装 `vector` extra。真正提供语义能力的是
-embedding 模型，Chroma 负责索引，不负责状态。
-
-```python
-from personatrace.chroma_index import ChromaEpisodeIndex
-
-index = ChromaEpisodeIndex(
-    path="./persona_data/chroma",
-    embed_fn=embed_fn,          # list[str] -> list[list[float]]
-)
-memory = MergedMemory(
-    user_id="alice",
-    sqlite_path="./personatrace.db",
-    vector_index=index,
-)
-```
-
-Chroma 不可用时自动退回字面 + 时间检索。这个兜底是刻意保留的，但对复述和更大的
-episode 库会更弱。v1 的 `persona_items` collection 不变；episode 使用独立的
-`episode_turns` collection。
-
-## 快速开始：结构化写入
-
-宿主负责抽取，PersonaTrace 负责存、排序、过期；这条路径不调用 LLM。
+自己接一次写入和查询，只需要一个 SQLite 文件：
 
 ```python
 from personatrace import MergedMemory
 
-memory = MergedMemory(
-    user_id="alice",
-    sqlite_path="./personatrace.db",   # one file for beliefs and intentions
-)
-# Without sqlite_path the default backend is still persistent: beliefs,
-# intentions, episodes and routines share the same backend, not memory-only.
-
-memory.write(
-    beliefs=[{
-        "category": "identity",
-        "label": "Name is Mo",
-        "confidence": 0.9,
-        "reasoning": "user introduced themselves",
-    }],
-    intentions=[{
-        "action": "attend class",
-        "due": "2026-10-25",
-        "importance": 0.9,
-        "confidence": 0.8,
-    }],
-    source="direct",
-)
-
-context = memory.build_context("When is my deadline?")
-print(context.agenda_lines)
-print(memory.inject("When is my deadline?"))
+memory = MergedMemory(user_id="demo", sqlite_path="demo-memory.db")
+try:
+    turn = memory.record_turn("看方案的时候，请先给我摘要。", operation_id="message-1")
+    memory.write(
+        beliefs=[{"category": "style_notes", "label": "看方案先给摘要"}],
+        episode_id=turn["episode_id"],
+    )
+    context = memory.build_context("帮我看一下方案")
+    print(context.related[0]["label"])
+    print(context.related[0]["evidence_texts"])
+finally:
+    memory.close()
 ```
 
-- `build_context()` 返回结构化数据，无副作用；
-- `inject()` 只是可选的 prompt 适配器，宿主可以自己渲染；
-- `source` 只允许 `direct / bridge / console`，主动回合不能写用户事实。
+`record_turn()` 保存原始对话，`write()` 接收宿主已经识别的结论，可以离线运行。`build_context()` 返回结构化结果，宿主也可以用 `inject()` 生成提示词片段。
 
-### Turn 和 routine
-
-```python
-turn = memory.record_turn("I have class every Tuesday at 19:00", session_id="s1")
-memory.label_routine(
-    "attend class",
-    time="19:00",
-    weekdays=[2],              # Monday=1 ... Sunday=7
-    anchor_date="2026-10-20",
-    valid_until="2026-12-20",  # semester end
-    status="candidate",
-)
-pack = memory.build_context("Are we talking?")
-print(pack.routine_probes)     # hint only; the host decides whether to ask
-```
-
-Routine 是 weekly，不是 daily。一次观察只生成 candidate；明确标注或确认后才成为
-weekly。`skipped_today`、`denied`、沉默是三种不同状态。
-
-## MCP
+### 接入 MCP
 
 ```json
 {
@@ -164,86 +67,34 @@ weekly。`skipped_today`、`denied`、沉默是三种不同状态。
 }
 ```
 
-十三个工具：`memory_state / memory_recall / memory_observe / memory_correct /
-memory_predict / memory_remember / memory_context / memory_agenda /
-memory_turn / memory_episodes / memory_routine_probe / memory_routine_feedback /
-memory_routine_label`。
-合并工具默认 SQLite，不需要 Redis。每次调用在独立 worker 进程里跑，8 秒到期
-直接杀进程：不会出现「返回超时但后台还在写」，也不会把线程池占满；下一次调用
-重新拉起 worker。`PERSONA_DB=off` 的进程内模式只用于测试。JSON-RPC batch
-数组会被逐条处理，坏消息返回错误而不是打挂 stdio 循环。两族工具共用同一个
-`PERSONA_USER_ID` 和同一个库，`memory_observe` 写的东西 `memory_context` 能看到。
+常用入口是 `memory_turn`、`memory_remember`、`memory_context` 和 `memory_episodes`。宿主可在确认数字和单位后用 `memory_calculate` 做精确的加减法。[完整工具和配置](docs/MCP.md)
+
+### 长对话历史建议开启向量检索
+
+从仓库安装 `python -m pip install -e ".[vector]"`，再在 MCP 配置里设置 `PERSONA_EMBEDDING_MODEL`。Chroma 在本机运行，为历史对话提供语义候选。SQLite 保存原文和状态。旧对话可以用 `personatrace-doctor --reindex` 分批补建索引，索引不可用时仍可用字面及时间检索。[开启方法](docs/MCP.md#optional-semantic-search-for-conversation-history)
+
+在同一批 30 道英文偏好题上，只切换 Chroma 这一路，找到正确证据会话的题数从 **22/30 到 25/30**，直接命中至少一条标注原话从 **12/30 到 16/30**。本机已有索引时，查询中位耗时从 **17.4 ms 到 586.1 ms**。这组数据测的是取证效果。
 
 ## 评测
 
-### LongMemEval_s：500 题
+**LongMemEval_s 使用 DeepSeek Flash，答对 456/500（91.2%）。** 排除参与选配置的 12 道试跑题后，答对 **444/488（90.98%）**。
 
-这是合并 episode 层的主外部结果，不是 200×50 本地回归集。作答和判分都是
-`deepseek-flash`，temperature 0；不是 GPT-4o。
+| 题型 | 答对 | 准确率 |
+|---|---:|---:|
+| 单会话 · 助手说过的话 | 56/56 | 100% |
+| 单会话 · 用户说过的话 | 66/70 | 94.29% |
+| 单会话 · 偏好推荐 | 25/30 | 83.33% |
+| 知识更新 | 74/78 | 94.87% |
+| 跨会话 | 116/133 | 87.22% |
+| 时间推理 | 119/133 | 89.47% |
 
-| Question type | Questions | Correct | Accuracy | tok/question |
-|---|---:|---:|---:|---:|
-| single-session-assistant | 56 | 55 | 98.2% | 21,591 |
-| single-session-user | 70 | 67 | 95.7% | 6,367 |
-| temporal-reasoning | 133 | 119 | 89.5% | 6,901 |
-| knowledge-update | 78 | 67 | 85.9% | 6,426 |
-| multi-session | 133 | 105 | 78.9% | 7,116 |
-| single-session-preference | 30 | 18 | 60.0% | 25,022 |
-| **total** | **500** | **431** | **86.2%** | **8,467** |
+回答和判分均使用 DeepSeek Flash。运行用了向量与字面混合检索、重排和最多 18 个会话。500 题合计 **12,307,609 输入 token、905,092 输出 token**。运行耗时 **13 分 17 秒**，含准备和配置试跑。这个数字描述的是该评测组合的问答表现。节律、改口和正常 MCP 接入另有回归测试和上面的演示。
 
-```text
-LLM self-judge            86.2%  (431/500)
-rule-judge lower bound    78.4%
-cost                      about CNY 5.50
-temporal subset           89.5%  (119/133)
-```
+[评测配置、旧结果和同类对照](docs/LONGMEMEVAL.md) · [汇总 JSON](benchmarks/longmemeval/deepseek-flash-2026-12-02.json) · [500 题逐题结果](benchmarks/longmemeval/deepseek-flash-2026-12-02.jsonl)
 
-结果文件是 `data/lme_500_final.json`。配置、口径和 hook 说明见
-[docs/LONGMEMEVAL.md](docs/LONGMEMEVAL.md)。
+## 设计与维护
 
-### 本地回归集
+- [时态内核](docs/MEMORY_V2.md) · [设计笔记](docs/DESIGN_NOTES.md) · [踩坑记录](docs/PITFALLS.zh-CN.md)
+- [本地检索回归](docs/LOCAL_EVAL.md) · [升级和旧版数据迁移](docs/UPGRADING.md) · [更新记录](CHANGELOG.md)
 
-200 条 belief / 50 条 query 只是 CI 回归 gate，不是 benchmark，故意不放在主结果：
-[docs/LOCAL_EVAL.md](docs/LOCAL_EVAL.md)。
-
-```bash
-python scripts/eval_recall.py --no-embed --fail-under 0.60 --gate-method "outer lex"
-```
-
-## 设计笔记
-
-失败分析、实测、取舍和踩坑在
-[DESIGN_NOTES.md](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/DESIGN_NOTES.md)；
-时序内核在
-[MEMORY_V2.md](https://github.com/Stellfract-Frost/PersonaTrace/blob/main/docs/MEMORY_V2.md)。
-
-## 现状与边界
-
-| 模块 | 状态 |
-|---|---|
-| v2 内核：保持率、双时态、证据、CAS | 已发布 |
-| SQLite 默认持久化 | 已发布 |
-| 17 类 belief + 中英 typed time | 已发布 |
-| 外层检索 + 时间桶 + 跨类别 | 已发布 |
-| 短期 intention：importance / TTL / anti-nag | 已发布 |
-| 保守的词面去重 | 已发布 |
-| `MergedMemory` + MCP | 已发布 |
-| episode + 回溯检索 | 已发布 |
-| episode 检索的可选 cross-encoder 重排 | 已发布 |
-| weekly routine + in-turn probe | 已发布 |
-| v1 → v2 迁移脚本 | 有；默认 dry-run |
-| 运行时 v1 | 2.0 已移除；只保留迁移 shim |
-| CI：Windows/Linux 测试 + recall 闸门 | 已发布 |
-
-去重是词面且保守的；低重叠的复述仍可能产生第二条记录。50 条查询只是 CI 回归 gate，
-不是 benchmark；外部结果是 LongMemEval。
-
-Routine 目前是 weekly 字段，不是完整 RFC 5545 RRULE parser；probe 只是 hint，
-宿主必须自己问并回传 feedback；没有后台定时器，也不会自动主动发消息。Chroma 不可用时
-episode 检索退回字面 + 时间；Chroma 需要外部 embed_fn。
-
-明确不做：UI、人格、主动消息、多租户、聊天平台插件本体。
-
-## License
-
-MIT
+[MIT License](LICENSE)

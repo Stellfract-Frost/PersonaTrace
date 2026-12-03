@@ -233,7 +233,7 @@ def test_aging_lines_no_memory_v2_fallback():
 
 
 def test_two_stage_recall_late_materialization(mem):
-    """表层只给标签（便宜），expand 才回表读 reasoning + 原文（贵但只在命中后）。"""
+    """两层读取：标签层带 reasoning（在内存里，免费）；expand 才读 L0 原文（贵，只在命中后）。"""
     now = time.time()
     mem.observe("goals", "交付驻车集 V1.0", track="work", ts=now,
                 reasoning="他说这周必须给客户演示，否则违约",
@@ -242,7 +242,10 @@ def test_two_stage_recall_late_materialization(mem):
                 reasoning="多次提到看久了眼睛疼", evidence_text="深色看着舒服点，白底眼睛疼")
 
     shallow = mem.recall(as_of=now, k=5)
-    assert "reasoning" not in shallow["shown"][0]          # 表层不带语境
+    # 语境（Layer 2）不再挂在 expand 上：它随标签层一起回，不额外读盘。
+    # 真正的成本边界是 L0 原文 —— 不传 expand 就一句都不读。
+    assert shallow["shown"][0]["reasoning"]
+    assert shallow["shown"][0]["evidence_count"] >= 1
     assert "evidence_texts" not in shallow["shown"][0]
 
     deep = mem.recall(as_of=now, k=5, expand=2)
@@ -518,10 +521,20 @@ def test_evidence_rows_are_scoped_per_belief(mem):
     )
     assert mem.b.hgetall(evidence_key("u_test", first.id, "episode-1"))["raw_text"] == "原文 A"
     assert mem.b.hgetall(evidence_key("u_test", second.id, "episode-1"))["raw_text"] == "原文 B"
-
     rows = mem.recall(query="项目 A", k=2, expand=1)["shown"]
     item = next(row for row in rows if row["label"] == "项目 A")
     assert "原文 A" in item["evidence_texts"]
+
+
+def test_reused_external_evidence_id_cannot_modify_historical_quote(mem):
+    start, end = 1_790_000_000., 1_790_000_010.
+    mem.observe("likes", "喜欢深色模式", evidence_id="quote", evidence_text="第一次的原话", ts=start)
+    mem.observe("likes", "喜欢深色模式", evidence_id="quote", evidence_text="第二次的原话", ts=end)
+    original, = mem.recall(query="深色", as_of=start, expand=1)["shown"]
+    current, = mem.recall(query="深色", as_of=end, expand=1)["shown"]
+    assert original["hits"] == 1 and original["evidence_texts"] == ["第一次的原话"]
+    assert current["hits"] == 2 and current["evidence_texts"] == ["第二次的原话"]
+    assert original["evidence"] != current["evidence"]
 
 
 def test_observe_can_clear_due(mem):
@@ -538,6 +551,19 @@ def test_observe_can_clear_due(mem):
     assert row["due_at_ts"] is None
     assert row["time_kind"] == "none"
     assert row["time_raw"] == ""
+
+
+def test_reinforcing_revived_belief_keeps_first_window_queryable(mem):
+    belief = mem.observe("likes", "tea", ts=100)
+    mem.invalidate(belief.id, ts=110, recorded_at=110)
+    mem.observe("likes", "tea", ts=120)
+    mem.observe("likes", "tea", ts=130)
+    assert mem.b.zrangebyscore(mem._tl, 0, 105) == [(belief.id, 100)]
+    # A pre-upgrade database may already contain the later timeline score.
+    mem.b.zadd(mem._tl, {belief.id: 120})
+    assert [b["hits"] for b in mem.state(as_of=105)] == [1]
+    assert mem.state(as_of=115) == []
+    assert [b["hits"] for b in mem.state(as_of=135)] == [3]
 
 
 def test_observe_revives_invalidated_belief(mem):
@@ -596,3 +622,44 @@ def test_sqlite_fallback_is_visible(monkeypatch, caplog):
     assert "falling back to in-process memory" in caplog.text
     assert "disk full" in (mv.last_backend_warning() or "")
     mv._LAST_BACKEND_WARNING = None
+
+
+def test_evidence_resolver_is_the_second_hop(mem):
+    """原文只存一份：L0 缺失时，按 evidence id 再问一次上层解析器。"""
+    now = time.time()
+    mem.observe("goals", "想学 Rust", track="work", ts=now,
+                reasoning="多次提到", evidence_id="ep-no-l0")
+
+    row = mem.state(as_of=now, expand=1)[0]
+    assert row["evidence_texts"] == []
+    assert row["evidence_missing"] == 1        # 缺失必须显式，不是空数组
+
+    mem.evidence_resolver = lambda uid, eid: "我打算今年学 Rust，但是怕没时间"
+    row = mem.state(as_of=now, expand=1)[0]
+    assert row["evidence_texts"] == ["我打算今年学 Rust，但是怕没时间"]
+    assert row["evidence_missing"] == 0
+
+
+def test_evidence_resolver_failure_is_counted_not_raised(mem):
+    """第二跳崩了不能把读路径拖死：按缺失计，标签层照常返回。"""
+    now = time.time()
+    mem.observe("goals", "想学 Rust", track="work", ts=now, evidence_id="ep-x")
+
+    def boom(uid, eid):
+        raise RuntimeError("episode store down")
+
+    mem.evidence_resolver = boom
+    rows = mem.state(as_of=now, expand=1)
+    assert rows[0]["label"] == "想学 Rust"
+    assert rows[0]["evidence_texts"] == []
+    assert rows[0]["evidence_missing"] == 1
+
+
+def test_evidence_resolver_rejects_non_string(mem):
+    """解析器返回 None/对象时按缺失处理，绝不把非字符串塞进上下文。"""
+    now = time.time()
+    mem.observe("goals", "想学 Rust", track="work", ts=now, evidence_id="ep-y")
+    mem.evidence_resolver = lambda uid, eid: None
+    row = mem.state(as_of=now, expand=1)[0]
+    assert row["evidence_texts"] == []
+    assert row["evidence_missing"] == 1

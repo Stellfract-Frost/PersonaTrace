@@ -11,15 +11,34 @@ Usage::
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
-from typing import Any, Optional, Type, TypeVar
+from typing import Any, Dict, Optional, Type, TypeVar
 
 from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
+
+
+def _supported_kwargs(fn: Any, wanted: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop keyword arguments the callable does not declare.
+
+    Thin wrappers and test doubles often expose ``chat_json(messages,
+    max_tokens)`` only. Passing an unsupported keyword raises ``TypeError``,
+    which the retry loop below would faithfully turn into three failed
+    attempts and a "model returned nothing" — a silent memory loss caused by
+    an optional feature. Introspection is the cheap way to stay additive.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):   # builtins / C callables: pass everything
+        return wanted
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return wanted
+    return {key: value for key, value in wanted.items() if key in params}
 
 
 class StructuredOutputError(RuntimeError):
@@ -36,12 +55,23 @@ def call_structured(
     *,
     retries: int = 2,
     max_tokens: int = 1200,
+    thinking: Optional[str] = None,
+    timeout: Optional[float] = None,
 ) -> T:
     """Ask for JSON, validate with Pydantic, and retry with the error text.
 
     ``retries`` is the number of *additional* attempts (2 means at most 3
     calls). Network/JSON errors are retried too; the conversation continues
     only after a valid object or the final failure, which the caller may catch.
+
+    ``thinking`` is forwarded only when set: clients that do not accept the
+    keyword (custom wrappers, test doubles) keep working unchanged, and
+    providers that reason by default can be told to spend the budget on the
+    object instead of the reasoning.
+
+    ``timeout`` is the per-attempt HTTP budget, forwarded only when set. Give
+    the *remaining* deadline, not the total: three attempts at 120s each is a
+    six-minute stall, which no chat pipeline should wait for.
     """
     schema = json.dumps(model_cls.model_json_schema(), ensure_ascii=False)
     messages = [{
@@ -54,11 +84,17 @@ def call_structured(
     }]
     last_error: Any = None
     attempts = max(0, int(retries)) + 1
+    kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
+    if thinking is not None:
+        kwargs["thinking"] = thinking
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    kwargs = _supported_kwargs(llm.chat_json, kwargs)
 
     for attempt in range(1, attempts + 1):
         payload: Optional[dict] = None
         try:
-            payload = llm.chat_json(messages, max_tokens=max_tokens)
+            payload = llm.chat_json(messages, **kwargs)
         except Exception as exc:  # network / provider / parse exception
             last_error = f"LLM call failed: {exc}"
         else:

@@ -108,6 +108,33 @@ CATEGORY_ALIASES: Dict[str, str] = {
 }
 
 
+def normalize_confidence(value: Any) -> float:
+    """把各种量纲的置信度折算到 0..1。
+
+    - 0..1 原样（负值钳到 0）；
+    - **整数** 2..5 视为 5 分制打分，按 n/5 折算；
+    - (1,5] 的**非整数**（如 1.5）视为写坏的 0..1，钳到 1.0 —— 这是既有
+      测试钉住的行为，和 4.5/5 这种真实打分相比，1.5 更像手滑；
+    - 大于 5 且不超过 100 的视为百分制；更大的值钳到 1.0。
+
+    以前整数打分一律落到 1.0：模型给 3 分（"中等确信"）会被存成"完全确定"，
+    既不复核也不降权，还会在预算竞争里挤掉真正可靠的条目。
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0.6
+    if number <= 1.0:
+        return max(0.0, number)
+    if 2 <= number <= 5 and float(number).is_integer():
+        return number / 5.0
+    if number <= 5.0:
+        return 1.0
+    if number <= 100.0:
+        return number / 100.0
+    return 1.0
+
+
 def normalize_category(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -755,6 +782,8 @@ class BeliefIn(BaseModel):
     reasoning: str = Field(default="", max_length=2000)
     evidence_text: str = Field(default="", max_length=4000)
     due: Optional[str] = Field(default=None, max_length=80)
+    routine_id: str = Field(default="", max_length=100)
+    supersedes: str = Field(default="", max_length=100)
 
     @field_validator("category")
     @classmethod
@@ -775,16 +804,8 @@ class BeliefIn(BaseModel):
     @field_validator("confidence")
     @classmethod
     def _confidence(cls, value: float) -> float:
-        # Accept both 0..1 and percent/1..5 scales, but store 0..1.
-        number = float(value)
-        if number > 1.0:
-            if number <= 5.0:
-                number = 1.0
-            elif number <= 100.0:
-                number /= 100.0
-            else:
-                number = 1.0
-        return max(0.0, min(1.0, number))
+        # Accept both 0..1, a 5-point integer score and a percent scale; store 0..1.
+        return normalize_confidence(value)
 
     @field_validator("due")
     @classmethod
@@ -839,20 +860,9 @@ def coerce_in(raw: Any, *, default_category: Optional[str] = None) -> Optional[B
     if label is None:
         return None
 
-    confidence = raw.get("confidence", 0.6)
-    try:
-        confidence = float(confidence)
-    except (TypeError, ValueError):
-        confidence = 0.6
-    if confidence > 1.0:
-        # 85 → 0.85; 1.5 is a malformed 0..1 score, so clamp it, not divide it.
-        if confidence <= 5.0:
-            confidence = 1.0
-        elif confidence <= 100.0:
-            confidence = confidence / 100.0
-        else:
-            confidence = 1.0
-    confidence = max(0.0, min(1.0, confidence))
+    # 和 BeliefIn 共用同一套折算：85 → 0.85，整数 3 → 0.6，1.5 → 1.0。
+    # 两处各写一份曾经导致不同入口对同一个数字给出不同置信度。
+    confidence = normalize_confidence(raw.get("confidence", 0.6))
 
     due = raw.get("due") or raw.get("deadline") or raw.get("due_text") or raw.get("time")
     if due is not None:
@@ -866,6 +876,8 @@ def coerce_in(raw: Any, *, default_category: Optional[str] = None) -> Optional[B
             reasoning=str(raw.get("reasoning") or raw.get("reason") or "")[:2000],
             evidence_text=str(raw.get("evidence_text") or raw.get("evidence") or "")[:4000],
             due=due or None,
+            routine_id=raw.get("routine_id") or "",
+            supersedes=raw.get("supersedes") or "",
         )
     except Exception:
         return None
